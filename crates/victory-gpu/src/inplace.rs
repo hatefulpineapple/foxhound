@@ -100,8 +100,65 @@ fn most() -> u64 {
 /// In place now: windows and their bytes, title buffers and their bytes;
 /// then, since the start: asks turned down because the memory is a view
 /// or not private memory committed whole, because the host refused,
-/// because of [`most`]; and what was let go because its memory changed.
-static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// because of [`most`]; and what was let go because its memory changed;
+/// then, in place now, of the windows: those over the page pool through
+/// views of our own ([`views_on`]) and their bytes; then, since the start,
+/// such windows the host refused, such windows kept when the title mapped
+/// again the pages they show, such windows let go because it mapped other
+/// pages where they had been read, such windows that went on with pages
+/// marked changed where nothing had read them yet, and such windows let go
+/// later because an ask reached a changed page.
+static STATS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+
+/// How many times a window over the pool through views of our own that
+/// began in each 4 MiB cell was let go because the title showed other pages
+/// there ([`views_let_go`]).
+static CHURN: std::sync::Mutex<BTreeMap<u64, u32>> = std::sync::Mutex::new(BTreeMap::new());
+
+/// After how many let-gos a cell's window over the pool is a copy instead
+/// of views of our own (`VICTORY_INPLACE_VIEWS_CHURN`; 0, never, unless
+/// set). Under Wine every view mapped or unmapped is a request to the
+/// wineserver, one thread for the whole prefix: with every window over the
+/// pool in views (kc/foxhound run 39) it took 81 % of a core, some 2,000
+/// views mapped and as many unmapped a second, and the title's threads
+/// waited behind it; with none (run 41) 30 %, but the copies' memory, which
+/// NVIDIA's Linux driver pins, went from 0.2 to 4.4 GB. At 2 (run 42),
+/// 800-880 cells had gone to copies by 3-5 minutes and the run reached the
+/// 18 GB cap: the churn is not in a few cells, so this is off until the
+/// cells' counts (logged with the line below) say where a limit pays.
+fn churn_limit() -> u32 {
+    static LIMIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("VICTORY_INPLACE_VIEWS_CHURN")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    })
+}
+
+/// A window over the pool through views of our own that began at `start`
+/// was let go because the title showed other pages there.
+pub(crate) fn views_let_go(start: u64) {
+    let mut churn = CHURN.lock().unwrap_or_else(|e| e.into_inner());
+    *churn.entry(start >> 22).or_default() += 1;
+}
+
+/// Whether the cell of `start` was let go [`churn_limit`] times.
+fn churned(start: u64) -> bool {
+    let limit = churn_limit();
+    limit != 0
+        && CHURN
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(start >> 22))
+            .is_some_and(|&n| n >= limit)
+}
+
+/// Counts a window over the pool let go at an ask that reached one of its
+/// changed pages (`crate::shadow`).
+pub(crate) fn own_views_let_go_at_ask() {
+    STATS[14].fetch_add(1, Ordering::Relaxed);
+}
 
 /// A buffer placed over title memory, and its heap.
 pub(crate) struct Placed {
@@ -111,6 +168,347 @@ pub(crate) struct Placed {
     pub(crate) gpu: u64,
     /// Bytes from the buffer's first byte to the title memory's first.
     pub(crate) bias: u64,
+    /// Where the CPU reads the bytes the buffer shows, from the title
+    /// memory's first byte on: the title's own address, or for a window
+    /// over the page pool our views' ([`OwnViews`]).
+    pub(crate) cpu: u64,
+    /// The views of our own the heap was opened on, if it was: they stay
+    /// mapped until the heap is gone.
+    pub(crate) views: Option<OwnViews>,
+}
+
+/// `VICTORY_INPLACE_VIEWS=1` (off by default; only with
+/// `VICTORY_INPLACE`): a window outside buffers over the page pool (the
+/// title's views of its physical pages) is not copied either. The pages
+/// it covers are mapped again, in the same order, into a range of our
+/// own (where the title shows nothing, a page of zeros), and that range
+/// is opened as a host heap by its address (`OpenExistingHeapFromAddress1`):
+/// shaders read the title's physical pages themselves, as on the console.
+///
+/// Windows of this kind are most of the copies kept in the PC's memory
+/// under Proton (run 25's census: 472 of 790 windows, 2.4 of 3.9 GB, 439
+/// of them with pages the title shows nothing at), and NVIDIA's Linux
+/// driver pins every page of a shared buffer when it is made, read or
+/// not. Windows refuses such a range (it takes one allocation only);
+/// vkd3d-proton hands the address to the driver
+/// (`VK_EXT_external_memory_host`), and the probe says whether the driver
+/// takes it.
+///
+/// When the title maps another page than the one a window shows into its
+/// range ([`title_memory_view`]), the window is let go if that page lies
+/// in the part of it anything has read (`OwnViews::note_read`; an ask
+/// without a length reads to the window's end). Otherwise the page is
+/// only marked changed, and the window goes at the first ask that
+/// reaches a changed page; the next ask opens a new one. A page the title
+/// takes away and maps nothing in its place goes on showing what it
+/// showed: the title does not read memory it has not mapped. (Run 27 let
+/// go 2,544 windows in four minutes when every unmap did; run 28, with
+/// only a different page doing it, still 1,529 in four minutes, and not
+/// one remap mapped the same page back: a 4 MiB window covers streamed
+/// texture pages beside what is read through it.)
+///
+/// shortcut: a descriptor slot written before a window was let go still
+/// shows the old one (the memory line counts slots that showed another
+/// copy than the one brought up to date).
+pub(crate) fn views_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_INPLACE_VIEWS").is_some_and(|v| v == "1"))
+}
+
+/// A range of our own address space where each 64 KiB page shows a page
+/// of one of the title's sections, or zeros ([`OwnViews::map`]); unmapped
+/// when dropped.
+pub(crate) struct OwnViews {
+    base: usize,
+    len: usize,
+    /// Our views' addresses.
+    views: Vec<usize>,
+    /// The title address of the first page, and what each page shows.
+    at: u64,
+    sources: Vec<Source>,
+    /// Pages the title has mapped another page at since (one bit each).
+    changed: Vec<AtomicU64>,
+    /// The lowest and highest title address read through the window.
+    read: [AtomicU64; 2],
+}
+
+/// What a page of an [`OwnViews`] shows: a section's handle and the byte
+/// offset of the page in it, or nothing (zeros).
+type Source = Option<(usize, u64)>;
+
+/// The most bytes of zeros one view shows: the size of [`zeros`].
+const ZEROS: usize = 4 << 20;
+
+/// A committed section of [`ZEROS`] bytes that nothing writes, for pages
+/// the title shows nothing at.
+fn zeros() -> Option<usize> {
+    static ZERO: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let handle = *ZERO.get_or_init(|| {
+        // SAFETY: a plain section of the page file, kept for the run.
+        unsafe {
+            mem::CreateFileMappingW(
+                windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                mem::PAGE_READWRITE | mem::SEC_COMMIT,
+                0,
+                ZEROS as u32,
+                std::ptr::null(),
+            ) as usize
+        }
+    });
+    (handle != 0).then_some(handle)
+}
+
+impl OwnViews {
+    /// Maps `sources` (one per 64 KiB page, in order) into a range of our
+    /// own, one view per run ([`runs`]).
+    fn map(sources: &[Source]) -> Option<OwnViews> {
+        let len = sources.len() * K64;
+        let runs = runs(sources);
+        let zero = if runs.iter().any(|run| run.2.is_none()) { zeros()? } else { 0 };
+        // SAFETY (the block): a placeholder of our own, split and replaced
+        // by views of live sections (the title's, which its views keep
+        // open, and ours); on a failure everything made is undone.
+        unsafe {
+            let process = windows_sys::Win32::System::Threading::GetCurrentProcess();
+            let base = mem::VirtualAlloc2(
+                process,
+                std::ptr::null(),
+                len,
+                mem::MEM_RESERVE | mem::MEM_RESERVE_PLACEHOLDER,
+                mem::PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            ) as usize;
+            if base == 0 {
+                return None;
+            }
+            let mut own = OwnViews {
+                base,
+                len,
+                views: Vec::with_capacity(runs.len()),
+                at: 0,
+                sources: sources.to_vec(),
+                changed: (0..sources.len().div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+                read: [AtomicU64::new(u64::MAX), AtomicU64::new(0)],
+            };
+            for (i, &(page, pages, source)) in runs.iter().enumerate() {
+                let at = base + page * K64;
+                let bytes = pages * K64;
+                // The run is split off the front of what is left of the
+                // placeholder, unless it is all that is left.
+                if i + 1 < runs.len() && mem::VirtualFree(at as *mut c_void, bytes, mem::MEM_RELEASE | mem::MEM_PRESERVE_PLACEHOLDER) == 0 {
+                    own.undo(at);
+                    return None;
+                }
+                let (section, offset) = source.unwrap_or((zero, 0));
+                let view = mem::MapViewOfFile3(
+                    section as windows_sys::Win32::Foundation::HANDLE,
+                    process,
+                    at as *const c_void,
+                    offset,
+                    bytes,
+                    mem::MEM_REPLACE_PLACEHOLDER,
+                    mem::PAGE_READWRITE,
+                    std::ptr::null_mut(),
+                    0,
+                );
+                OWN_VIEW_CALLS[0].fetch_add(1, Ordering::Relaxed);
+                if view.Value as usize != at {
+                    own.undo(at);
+                    return None;
+                }
+                own.views.push(at);
+            }
+            Some(own)
+        }
+    }
+
+    /// After a failure at `at`: the views made are unmapped, and what is
+    /// left of the placeholder from `at` on (split or not) is released.
+    fn undo(&mut self, at: usize) {
+        self.unmap();
+        let end = self.base + self.len;
+        let mut piece = at;
+        while piece < end {
+            // SAFETY: plain data filled in by the query, of our own range.
+            let mut info: mem::MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: a valid out pointer of the right size.
+            if unsafe { mem::VirtualQuery(piece as *const c_void, &mut info, size_of_val(&info)) } == 0 || info.RegionSize == 0 {
+                break;
+            }
+            // SAFETY: a placeholder of ours, nothing mapped in it.
+            unsafe { mem::VirtualFree(piece as *mut c_void, 0, mem::MEM_RELEASE) };
+            piece = info.BaseAddress as usize + info.RegionSize;
+        }
+    }
+
+    /// Whether the pages of `[at, at + len)` this range shows are the
+    /// section's pages from `offset` on: `None` if it shows none of them.
+    pub(crate) fn shows(&self, at: u64, len: u64, section: usize, offset: u64) -> Option<bool> {
+        let k64 = K64 as u64;
+        let from = at.max(self.at);
+        let to = (at + len).min(self.at + (self.sources.len() * K64) as u64);
+        if from >= to {
+            return None;
+        }
+        Some((from / k64..to.div_ceil(k64)).all(|page| {
+            let here = (page * k64 - self.at) / k64;
+            self.sources[here as usize] == Some((section, offset + (page * k64).saturating_sub(at)))
+        }))
+    }
+
+    /// The window's pages that `[from, to)` covers, as indices.
+    fn pages(&self, from: u64, to: u64) -> std::ops::Range<usize> {
+        let k64 = K64 as u64;
+        let end = self.at + (self.sources.len() * K64) as u64;
+        let (from, to) = (from.max(self.at), to.min(end));
+        if from >= to {
+            return 0..0;
+        }
+        ((from - self.at) / k64) as usize..(to - self.at).div_ceil(k64) as usize
+    }
+
+    /// `[from, to)` was asked for through the window.
+    pub(crate) fn note_read(&self, from: u64, to: u64) {
+        self.read[0].fetch_min(from, Ordering::Relaxed);
+        self.read[1].fetch_max(to, Ordering::Relaxed);
+    }
+
+    /// Whether anything has read the part of the window `[from, to)` lies in.
+    pub(crate) fn was_read(&self, from: u64, to: u64) -> bool {
+        from < self.read[1].load(Ordering::Relaxed) && to > self.read[0].load(Ordering::Relaxed)
+    }
+
+    /// The title mapped other pages at `[from, to)`.
+    pub(crate) fn mark_changed(&self, from: u64, to: u64) {
+        for page in self.pages(from, to) {
+            self.changed[page / 64].fetch_or(1 << (page % 64), Ordering::Relaxed);
+        }
+    }
+
+    /// Whether a page of `[from, to)` was mapped anew since.
+    pub(crate) fn changed_in(&self, from: u64, to: u64) -> bool {
+        self.pages(from, to).any(|page| self.changed[page / 64].load(Ordering::Relaxed) & (1 << (page % 64)) != 0)
+    }
+
+    fn unmap(&mut self) {
+        // SAFETY: a pseudo handle.
+        let process = unsafe { windows_sys::Win32::System::Threading::GetCurrentProcess() };
+        OWN_VIEW_CALLS[1].fetch_add(self.views.len() as u64, Ordering::Relaxed);
+        for at in self.views.drain(..) {
+            // SAFETY: a view of ours; unmapped without a placeholder, its
+            // range is freed.
+            unsafe { mem::UnmapViewOfFile2(process, mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: at as *mut c_void }, 0) };
+        }
+    }
+}
+
+/// Views of the page pool mapped and unmapped for windows in place, since
+/// the start. Under Wine each is a request of the wineserver's that walks
+/// the process's list of views ([`own_view_calls`]).
+static OWN_VIEW_CALLS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// Views of the page pool mapped and unmapped for windows in place since the
+/// start.
+pub(crate) fn own_view_calls() -> [u64; 2] {
+    OWN_VIEW_CALLS.each_ref().map(|n| n.load(Ordering::Relaxed))
+}
+
+/// The views [`OwnViews::map`] makes for `sources`: (first page, pages,
+/// the first page's source), with pages that follow one another in one
+/// section, and runs of zeros up to [`ZEROS`], joined.
+fn runs(sources: &[Source]) -> Vec<(usize, usize, Source)> {
+    let mut runs: Vec<(usize, usize, Source)> = Vec::new();
+    for (page, &source) in sources.iter().enumerate() {
+        if let Some(last) = runs.last_mut() {
+            let follows = match (last.2, source) {
+                (Some((s, o)), Some((t, p))) => s == t && p == o + (last.1 * K64) as u64,
+                (None, None) => (last.1 + 1) * K64 <= ZEROS,
+                _ => false,
+            };
+            if follows {
+                last.1 += 1;
+                continue;
+            }
+        }
+        runs.push((page, 1, source));
+    }
+    runs
+}
+
+impl Drop for OwnViews {
+    fn drop(&mut self) {
+        self.unmap();
+    }
+}
+
+// SAFETY: only addresses of a range that is ours alone are kept; the CPU
+// never writes through it, the host reads it.
+unsafe impl Send for OwnViews {}
+// SAFETY: as above.
+unsafe impl Sync for OwnViews {}
+
+/// The sources of the 64 KiB pages of `[at, at + len)` (64 KiB aligned),
+/// as the title's views show them now. `None` if no page is in a view, or
+/// if a page in none is committed memory (private memory beside the pool,
+/// which no view of ours can show).
+fn sources(at: usize, len: usize) -> Option<Vec<Source>> {
+    let found: Vec<Source> = {
+        let v = views();
+        (0..len.div_ceil(K64))
+            .map(|k| {
+                let page = at + k * K64;
+                v.views
+                    .range(..=page)
+                    .next_back()
+                    .filter(|(base, view)| **base + view.0 > page)
+                    .map(|(base, view)| (view.1, view.2 + (page - base) as u64))
+            })
+            .collect()
+    };
+    if found.iter().all(Option::is_none) {
+        return None;
+    }
+    // A page in no view must not be committed memory; one answer of the
+    // system's covers a region of one state, so the pages after it in that
+    // region are not asked about again. (Asked page by page, up to 64 a
+    // window: 961 queries a second, 2.8 s of waits on Wine's one lock for
+    // the address space, run 68's timeline.)
+    let mut known_to = 0usize;
+    for (k, _) in found.iter().enumerate().filter(|(_, s)| s.is_none()) {
+        let page = at + k * K64;
+        if page < known_to {
+            continue;
+        }
+        // SAFETY: plain data filled in by the query.
+        let mut info: mem::MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        let n = unsafe { mem::VirtualQuery(page as *const c_void, &mut info, size_of_val(&info)) };
+        if n == 0 || info.State == mem::MEM_COMMIT {
+            return None;
+        }
+        known_to = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+    }
+    Some(found)
+}
+
+/// Title memory `[start, start + len)` of the page pool in place through
+/// views of our own ([`views_on`]). `Err` with nothing if the memory is
+/// not the pool's or could not be mapped again (nothing was asked of the
+/// host), with the host's error if it refused.
+fn place_views(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, Option<windows::core::Error>> {
+    let at = start & !(K64 as u64 - 1);
+    let bytes = (start + len.max(1)).next_multiple_of(K64 as u64) - at;
+    let sources = sources(at as usize, bytes as usize).ok_or(None)?;
+    let mut own = OwnViews::map(&sources).ok_or(None)?;
+    own.at = at;
+    let heap = open(device, From::Part(own.base, own.len)).map_err(Some)?;
+    let buffer = place(device, &heap, 0, bytes).map_err(Some)?;
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
+    let cpu = own.base as u64 + (start - at);
+    Ok(Placed { buffer, heap, gpu, bias: start - at, cpu, views: Some(own) })
 }
 
 /// Opens the 64 KiB pages that hold title memory `[start, start + len)`
@@ -127,7 +525,7 @@ pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<
     let buffer = place(device, &heap, 0, bytes).map_err(Some)?;
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
-    Ok(Placed { buffer, heap, gpu, bias: start - at })
+    Ok(Placed { buffer, heap, gpu, bias: start - at, cpu: start, views: None })
 }
 
 /// Title memory `[start, start + len)` in place, for a window outside
@@ -137,12 +535,45 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     if level() < if window { 1 } else { 2 } {
         return None;
     }
+    // A window over the page pool, through views of our own. Memory that
+    // is not the pool's (or that could not be mapped again) goes on to the
+    // rules below, which turn the pool's down.
+    // One whose cell the title maps anew all the time is a copy instead
+    // ([`churn_limit`]).
+    if window && views_on() && churned(start) {
+        STATS[15].fetch_add(1, Ordering::Relaxed);
+    } else if window && views_on() {
+        let host = crate::host::host()?;
+        match place_views(&host.device, start, len) {
+            Ok(placed) => {
+                for (at, n) in [(0, 1), (1, len), (8, 1), (9, len)] {
+                    STATS[at].fetch_add(n, Ordering::Relaxed);
+                }
+                return Some(placed);
+            }
+            Err(None) => {}
+            Err(Some(e)) => {
+                if STATS[10].fetch_add(1, Ordering::Relaxed) < 8 {
+                    tracing::warn!(
+                        start = format_args!("{start:#x}"),
+                        len,
+                        error = %e,
+                        "a window over the page pool not opened in place through views of our own: a copy instead"
+                    );
+                }
+                return None;
+            }
+        }
+    }
     // View memory: known from the runtime without asking Windows.
     if cover(start as usize, len as usize) != Cover::None {
         STATS[4].fetch_add(1, Ordering::Relaxed);
         return None;
     }
-    if STATS[1].load(Ordering::Relaxed) + STATS[3].load(Ordering::Relaxed) + len > most() {
+    // Windows over the pool lock nothing the title has not mapped: not
+    // counted here.
+    let locked = STATS[1].load(Ordering::Relaxed).saturating_sub(STATS[9].load(Ordering::Relaxed));
+    if locked + STATS[3].load(Ordering::Relaxed) + len > most() {
         STATS[6].fetch_add(1, Ordering::Relaxed);
         return None;
     }
@@ -175,11 +606,16 @@ pub(crate) fn counted(window: bool, bytes: u64) {
     STATS[at + 1].fetch_add(bytes, Ordering::Relaxed);
 }
 
-/// What [`place_for`] gave is gone.
-pub(crate) fn gone(window: bool, bytes: u64) {
+/// What [`place_for`] gave is gone; `views` if it was over the page pool
+/// through views of our own.
+pub(crate) fn gone(window: bool, bytes: u64, views: bool) {
     let at = if window { 0 } else { 2 };
     STATS[at].fetch_sub(1, Ordering::Relaxed);
     STATS[at + 1].fetch_sub(bytes, Ordering::Relaxed);
+    if views {
+        STATS[8].fetch_sub(1, Ordering::Relaxed);
+        STATS[9].fetch_sub(bytes, Ordering::Relaxed);
+    }
 }
 
 /// Title memory `[at, at + len)` is about to show something else, or the
@@ -207,11 +643,30 @@ fn say() {
         return;
     }
     let s: Vec<u64> = STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
+    // Cells by how often their window over the pool was let go: at least
+    // 1, 2, 4, 8, 16 and 32 times ([`views_let_go`]).
+    let mut churn = [0u64; 6];
+    for &n in CHURN.lock().unwrap_or_else(|e| e.into_inner()).values() {
+        for (at, least) in [1, 2, 4, 8, 16, 32].into_iter().enumerate() {
+            churn[at] += u64::from(n >= least);
+        }
+    }
     tracing::info!(
-        "title memory in place: {} windows {} MB, {} title buffers {} MB (no copy, no refresh, no copy-back); turned down: {} view memory or not private memory committed whole, \
+        "title memory in place: {} windows {} MB ({} of them {} MB over the page pool through views of our own, VICTORY_INPLACE_VIEWS; {} such refused by the host, \
+         {} kept and {} let go when the title mapped pages there again, {} marked changed where nothing had read, {} let go at a later ask, {} made copies instead in cells that churn, VICTORY_INPLACE_VIEWS_CHURN; cells let go at least 1, 2, 4, 8, 16, 32 times: {:?}), \
+         {} title buffers {} MB (no copy, no refresh, no copy-back); turned down: {} view memory or not private memory committed whole, \
          {} refused by the host, {} over VICTORY_INPLACE_MB; {} let go because their memory changed",
         s[0],
         s[1] >> 20,
+        s[8],
+        s[9] >> 20,
+        s[10],
+        s[11],
+        s[12],
+        s[13],
+        s[14],
+        s[15],
+        churn,
         s[2],
         s[3] >> 20,
         s[4],
@@ -382,6 +837,13 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
     // another view must look at them again, and the pages are noted written
     // there (`crate::watch`).
     crate::watch::views_mapped(section, offset, len);
+    // Windows over the pool that showed other pages here go.
+    if STATS[8].load(Ordering::Relaxed) != 0 {
+        let (kept, gone, marked) = crate::shadow::own_views_mapped(at as u64, len as u64, section, offset);
+        STATS[11].fetch_add(kept, Ordering::Relaxed);
+        STATS[12].fetch_add(gone, Ordering::Relaxed);
+        STATS[13].fetch_add(marked, Ordering::Relaxed);
+    }
 }
 
 /// What `[at, at + len)` showed is gone ([`crate::title_memory_remapped`]):
@@ -876,6 +1338,11 @@ pub(crate) struct Probe {
     /// A section made with `SEC_RESERVE` (as `xmem` makes the page pool)
     /// was refused.
     pub(crate) reserved_section_refused: bool,
+    /// Pages of a section mapped again into a range of our own (out of
+    /// order, with zeros between) open by that range's address, and the
+    /// GPU reads them in our order, also what the CPU wrote afterwards
+    /// through another view (`VICTORY_INPLACE_VIEWS`).
+    pub(crate) own_views_read: bool,
 }
 
 /// Tries the openings on memory of the probe's own, made the way `xmem`
@@ -907,14 +1374,15 @@ pub(crate) fn probe(device: &ID3D12Device, memory: &dyn Fn() -> Option<[u64; 4]>
     unsafe {
         private(&mut p, &mut rig);
         section(&mut p, &mut rig);
+        own_views(&mut p, &mut rig);
         if mb > 0 {
             cost(&mut p, &mut rig, memory, mb);
         }
     }
     p.lines.push(format!(
         "VERDICT: private memory in place: reads {}, writes {}; the page pool's section in place: reads {}, writes {}, whatever the views do {}; \
-         a reserved section is refused {} (the pool must be made committed to be opened)",
-        p.part_reads, p.part_writes, p.section_reads, p.section_writes, p.section_outlives_views, p.reserved_section_refused
+         a reserved section is refused {} (the pool must be made committed to be opened); the pool through views of our own: reads {}",
+        p.part_reads, p.part_writes, p.section_reads, p.section_writes, p.section_outlives_views, p.reserved_section_refused, p.own_views_read
     ));
     p
 }
@@ -1069,6 +1537,67 @@ unsafe fn section(p: &mut Probe, rig: &mut Rig) {
         // The placeholder was split in two: each half is released.
         mem::VirtualFree(hole.cast(), 0, mem::MEM_RELEASE);
         mem::VirtualFree(hole.add(8 * K64).cast(), 0, mem::MEM_RELEASE);
+    }
+}
+
+/// Pages of a committed section mapped again into a range of our own as
+/// [`OwnViews`] maps the page pool's: out of order and with a page the
+/// title would show nothing at; that range opened by its address.
+unsafe fn own_views(p: &mut Probe, rig: &mut Rig) {
+    const SIZE: usize = 8 * K64;
+    // SAFETY (the whole function): the section and the views made here.
+    unsafe {
+        let invalid = windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        let handle = mem::CreateFileMappingW(invalid, std::ptr::null(), mem::PAGE_READWRITE | mem::SEC_COMMIT, 0, SIZE as u32, std::ptr::null());
+        if handle.is_null() {
+            p.lines.push("the pool through views of our own: no section to try with".to_owned());
+            return;
+        }
+        // The title's kind of view of the whole section.
+        let whole = mem::MapViewOfFile(handle, mem::FILE_MAP_WRITE, 0, 0, SIZE);
+        if whole.Value.is_null() {
+            windows_sys::Win32::Foundation::CloseHandle(handle);
+            p.lines.push("the pool through views of our own: no view to try with".to_owned());
+            return;
+        }
+        let bytes = whole.Value.cast::<u8>();
+        fill(bytes, SIZE, 7);
+        let page = |k: usize| std::slice::from_raw_parts(bytes.add(k * K64), K64).to_vec();
+        let h = handle as usize;
+        let sources = [Some((h, (5 * K64) as u64)), Some((h, (2 * K64) as u64)), None, Some((h, (3 * K64) as u64))];
+        match OwnViews::map(&sources) {
+            None => p.lines.push("the pool through views of our own: mapping them failed".to_owned()),
+            Some(own) => {
+                let opened = open(&rig.device, From::Part(own.base, own.len));
+                p.lines.push(format!(
+                    "the pool through views of our own, opened by their address (OpenExistingHeapFromAddress1; VICTORY_INPLACE_VIEWS): {}",
+                    hr(&opened)
+                ));
+                if let Ok(heap) = &opened {
+                    match place(&rig.device, heap, 0, own.len as u64) {
+                        Ok(buffer) => {
+                            let mut want = page(5);
+                            want.extend(page(2));
+                            want.extend(vec![0u8; K64]);
+                            want.extend(page(3));
+                            let reads = rig.fetch(&buffer, 0, 4 * K64).is_ok_and(|got| got == want);
+                            fill(bytes.add(2 * K64), K64, 99);
+                            let later = page(2);
+                            let follows = rig.fetch(&buffer, K64 as u64, K64).is_ok_and(|got| got == later);
+                            p.own_views_read = reads && follows;
+                            p.lines.push(format!(
+                                "  the GPU reads the pages in our order, zeros where none: {reads}; and what the CPU wrote afterwards through another view: {follows}"
+                            ));
+                        }
+                        Err(e) => p.lines.push(format!("  a buffer placed in it: REFUSED {:#010x} ({})", e.code().0, e.message().trim())),
+                    }
+                }
+                drop(opened);
+                drop(own);
+            }
+        }
+        mem::UnmapViewOfFile(whole);
+        windows_sys::Win32::Foundation::CloseHandle(handle);
     }
 }
 
@@ -1373,6 +1902,81 @@ pub(crate) mod tests {
         v.note_section(handle, K64 as u64, true);
         v.views.insert(first, (K64, handle, 0));
         assert_ne!(v.physical_backings(&span(first + 8, 16))[0].generation, partial[0].generation);
+    }
+    /// Our own views of the pool: pages that follow one another in one
+    /// section are one view, a page from elsewhere starts another, and
+    /// runs of zeros are joined up to the zero section's size.
+    #[test]
+    fn own_views_join_what_follows() {
+        let k = K64 as u64;
+        let sources = [Some((9, 4 * k)), Some((9, 5 * k)), Some((9, 2 * k)), Some((8, 3 * k)), None, None, Some((8, 4 * k))];
+        assert_eq!(
+            runs(&sources),
+            vec![(0, 2, Some((9, 4 * k))), (2, 1, Some((9, 2 * k))), (3, 1, Some((8, 3 * k))), (4, 2, None), (6, 1, Some((8, 4 * k)))]
+        );
+        let holes = vec![None; ZEROS / K64 + 3];
+        assert_eq!(runs(&holes), vec![(0, ZEROS / K64, None), (ZEROS / K64, 3, None)]);
+        assert!(runs(&[]).is_empty());
+    }
+
+    /// With a limit of two (`VICTORY_INPLACE_VIEWS_CHURN=2`), a cell whose
+    /// window over the pool was let go twice gets copies from then on; one
+    /// let go once, or never, gets views. Without one, none does.
+    #[test]
+    fn a_cell_that_churns_gets_copies() {
+        let (once, twice) = (0x7f00_0040_0000u64, 0x7f00_0080_0000u64);
+        if churn_limit() != 2 {
+            views_let_go(twice);
+            views_let_go(twice);
+            assert!(churn_limit() != 0 || !churned(twice));
+            return;
+        }
+        assert!(!churned(once) && !churned(twice));
+        views_let_go(once);
+        views_let_go(twice + 0x1_0000);
+        views_let_go(twice + 0x20_0000);
+        assert!(!churned(once));
+        assert!(churned(twice) && churned(twice + 0x3f_0000));
+        assert!(!churned(twice + 0x40_0000));
+    }
+
+    /// A window over the pool says whether a page the title maps again is
+    /// the one it shows: the same section page keeps it, another page or a
+    /// page where it showed zeros does not, and a range beside it is none of
+    /// its business.
+    #[test]
+    fn own_views_know_the_pages_they_show() {
+        let k = K64 as u64;
+        let at = 0x7_0000_0000u64;
+        let own = OwnViews {
+            base: 0,
+            len: 0,
+            views: Vec::new(),
+            at,
+            sources: vec![Some((9, 4 * k)), Some((9, 7 * k)), None],
+            changed: vec![AtomicU64::new(0)],
+            read: [AtomicU64::new(u64::MAX), AtomicU64::new(0)],
+        };
+        assert_eq!(own.shows(at, k, 9, 4 * k), Some(true));
+        assert_eq!(own.shows(at + k, k, 9, 7 * k), Some(true));
+        assert_eq!(own.shows(at + k, k, 9, 5 * k), Some(false));
+        assert_eq!(own.shows(at + k, k, 8, 7 * k), Some(false));
+        assert_eq!(own.shows(at + 2 * k, k, 9, 0), Some(false));
+        // Two pages mapped as one view: both must be the ones shown.
+        assert_eq!(own.shows(at, 2 * k, 9, 4 * k), Some(false));
+        assert_eq!(own.shows(at + 3 * k, k, 9, 0), None);
+        assert_eq!(own.shows(at - k, k, 9, 0), None);
+        // A view that begins before the window: its page there is offset on.
+        assert_eq!(own.shows(at - k, 2 * k, 9, 3 * k), Some(true));
+        // Nothing read yet; a read of the first page; a page marked changed
+        // outside it, and an ask that reaches it.
+        assert!(!own.was_read(at, at + 3 * k));
+        own.note_read(at + 0x100, at + 0x200);
+        assert!(own.was_read(at, at + k) && !own.was_read(at + k, at + 2 * k));
+        own.mark_changed(at + 2 * k, at + 3 * k);
+        assert!(!own.changed_in(at, at + 2 * k));
+        assert!(own.changed_in(at + k + 0x10, at + 2 * k + 0x10));
+        assert!(!own.changed_in(at + 3 * k, at + 4 * k));
     }
 
     /// Views as the runtime tells them: a range inside one view, or over

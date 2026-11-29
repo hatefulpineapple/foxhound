@@ -1353,6 +1353,47 @@ mod tests {
         }
     }
 
+    /// What shaders wrote into views the runtime keeps in its books alone
+    /// goes into their pages, and the views stay placeholders (no view of
+    /// the host's, no request of the wineserver's); memory beside them is
+    /// written as before.
+    #[test]
+    fn writes_into_views_in_the_books_alone_go_into_their_pages() {
+        use crate::watch::test_books::{IN_BOOKS, books};
+        use windows_sys::Win32::System::Memory::*;
+        const K: usize = 64 << 10;
+        books();
+        let (mut pages, mut more) = (vec![0u8; K], vec![0u8; K]);
+        // SAFETY: a reservation of ours: the first and the third blocks
+        // committed, the second and the fourth views in the books.
+        unsafe {
+            let at = VirtualAlloc(std::ptr::null(), 4 * K, MEM_RESERVE, PAGE_NOACCESS).cast::<u8>();
+            assert!(!at.is_null());
+            assert!(!VirtualAlloc(at.cast(), K, MEM_COMMIT, PAGE_READWRITE).is_null());
+            assert!(!VirtualAlloc(at.add(2 * K).cast(), K, MEM_COMMIT, PAGE_READWRITE).is_null());
+            let views =
+                [(at as usize + K, K, pages.as_mut_ptr() as usize), (at as usize + 3 * K, K, more.as_mut_ptr() as usize)];
+            IN_BOOKS.lock().unwrap().extend(views);
+            let from: Vec<u8> = (0..4 * K - 0x500).map(|i| (i % 251) as u8 + 1).collect();
+            super::write_mapped(at.add(0x500), from.as_ptr(), from.len());
+            let wrote = |i: usize| from[i - 0x500];
+            for i in [0x500, K - 1, 2 * K, 3 * K - 1] {
+                assert_eq!(*at.add(i), wrote(i), "committed memory, byte {i:#x}");
+            }
+            for i in [0, 7, K - 1] {
+                assert_eq!(pages[i], wrote(K + i), "the first view's page, byte {i:#x}");
+                assert_eq!(more[i], wrote(3 * K + i), "the second view's page, byte {i:#x}");
+            }
+            assert_eq!(*at.add(0x4ff), 0, "before the write");
+            // The views are still placeholders to the host.
+            let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+            assert_ne!(VirtualQuery(at.add(K).cast(), &mut info, size_of_val(&info)), 0);
+            assert_eq!(info.State, MEM_RESERVE);
+            IN_BOOKS.lock().unwrap().retain(|view| !views.contains(view));
+            assert_ne!(VirtualFree(at.cast(), 0, MEM_RELEASE), 0);
+        }
+    }
+
     /// Zeros for a title destination that went meanwhile are no fault.
     #[test]
     fn zeros_where_nothing_is_are_lost() {
@@ -10737,6 +10778,32 @@ fn direct_writes() -> bool {
 /// Copies host memory into title memory after a submission (what shaders
 /// wrote), leaving pages that are not mapped alone.
 pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
+    // Views the runtime keeps in its books alone (`VICTORY_SOFT_VIEWS`) are
+    // written in their pages ([`crate::watch::SoftViews::write`]); made real
+    // here, each was a map and later an unmap, requests of the wineserver's
+    // that walk the process's views (run 85).
+    if let Some(soft) = crate::watch::soft() {
+        let mut done = 0;
+        while done < len {
+            let at = dst.wrapping_add(done);
+            let from = src.wrapping_add(done);
+            let (in_pages, n) = (soft.write)(at as usize, from, len - done);
+            if n == 0 {
+                break;
+            }
+            if !in_pages {
+                write_mapped_host(at, from, n);
+            }
+            done += n;
+        }
+        return;
+    }
+    write_mapped_host(dst, src, len);
+}
+
+/// [`write_mapped`] through the host's mappings: what the runtime keeps in
+/// its books alone is made real first.
+fn write_mapped_host(dst: *mut u8, src: *const u8, len: usize) {
     use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     crate::watch::materialize(dst as usize, len);

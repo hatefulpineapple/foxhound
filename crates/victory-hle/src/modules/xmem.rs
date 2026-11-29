@@ -1218,8 +1218,18 @@ enum Call {
     Commit = 13,
 }
 
+/// Views of title memory the runtime mapped and unmapped since the start.
+static HOST_CALLS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
 /// Runs `f`, a system call, and counts it while the streaming log is on.
 fn counted<T>(call: Call, f: impl FnOnce() -> T) -> T {
+    // (Always: maps and unmaps, each a request of the wineserver's under
+    // Wine, which walks the process's list of views. `soft_line` says them.)
+    match call {
+        Call::Map => HOST_CALLS[0].fetch_add(1, Ordering::Relaxed),
+        Call::Unmap => HOST_CALLS[1].fetch_add(1, Ordering::Relaxed),
+        _ => 0,
+    };
     if !super::dstorage::stream_log::on() {
         return f();
     }
@@ -2459,11 +2469,32 @@ fn soft_views() -> u8 {
             use_soft_views();
             let said = std::thread::Builder::new().name("victory-soft-views".into()).spawn(|| {
                 let mut before = ([0; SOFT_FIELDS], [0; 2]);
+                let mut calls = [0u64; 4];
                 loop {
                     std::thread::sleep(std::time::Duration::from_secs(10));
                     if let Some(line) = soft_line(&mut before, 10) {
                         tracing::info!("{line}");
                     }
+                    let [ours_mapped, ours_unmapped] = victory_gpu::own_view_calls();
+                    let now = [
+                        HOST_CALLS[0].load(Ordering::Relaxed),
+                        HOST_CALLS[1].load(Ordering::Relaxed),
+                        ours_mapped,
+                        ours_unmapped,
+                    ];
+                    let d: Vec<u64> = now.iter().zip(calls).map(|(n, b)| n - b).collect();
+                    calls = now;
+                    tracing::info!(
+                        "views mapped and unmapped, last 10 s (under Wine each a request of the wineserver's, which walks the \
+                         process's list of views): the title's memory {} mapped, {} unmapped; windows in place over the page \
+                         pool {} mapped, {} unmapped; views now: the runtime's {}, the windows' {}",
+                        d[0],
+                        d[1],
+                        d[2],
+                        d[3],
+                        now[0] - now[1],
+                        now[2] - now[3]
+                    );
                 }
             });
             tracing::info!(
@@ -2485,6 +2516,7 @@ fn use_soft_views() {
         materialize: |at, len| materialize_for(at, len, Touch::Asked),
         fault: |at, code| materialize_for(at, 1, Touch::Fault(code)),
         read: soft_read,
+        write: soft_write,
         runs: soft_runs,
     });
 }
@@ -2726,6 +2758,42 @@ fn soft_read(at: usize, to: *mut u8, len: usize) -> (bool, usize) {
     unsafe { std::ptr::copy_nonoverlapping((window + within) as *const u8, to, n) };
     count(Soft::Reads, 1);
     count(Soft::ReadBytes, n as u64);
+    (true, n)
+}
+
+/// For the GPU side (`victory_gpu::SoftViews::write`): [`soft_read`] the
+/// other way, what shaders wrote put back into the pages of a view in our
+/// books alone through the section's own view, and the view left as it is.
+/// (Made real for the write, each was a map and later an unmap, requests of
+/// the wineserver's: 2,135 views in 10 s asked for by the GPU side, run 85.)
+/// The caller has told of the write (`victory_gpu` `watch::writing`), which
+/// counts at every address the page is shown at.
+fn soft_write(at: usize, from: *const u8, len: usize) -> (bool, usize) {
+    if len == 0 || !maybe_lazy(at, len) {
+        return (false, len);
+    }
+    let found = {
+        let lazy = LAZY.read().unwrap_or_else(|e| e.into_inner());
+        match lazy.range(..=at).next_back().filter(|(base, view)| at < **base + view.0) {
+            Some((&base, (size, slice))) => Ok((base, *size, slice.clone())),
+            None => Err(lazy.range(at..).next().map_or(len, |(&next, _)| (next - at).min(len))),
+        }
+    };
+    let (base, size, slice) = match found {
+        Ok(view) => view,
+        Err(n) => return (false, n),
+    };
+    let n = (base + size - at).min(len);
+    let (first, within) = ((at - base) / PAGE, (at - base) % PAGE);
+    // (No window of the section: written as other memory is, which makes
+    // the view real first.)
+    let Some(window) = slice.section.window(slice.index + first, (within + n).div_ceil(PAGE)) else {
+        return (false, n);
+    };
+    // SAFETY: `n` committed bytes of the section's view, which stands while
+    // the section is held; the caller's `from` holds as many. The title's
+    // own accesses to the pages race as on the console.
+    unsafe { std::ptr::copy_nonoverlapping(from, (window + within) as *mut u8, n) };
     (true, n)
 }
 

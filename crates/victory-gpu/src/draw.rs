@@ -717,6 +717,10 @@ type RootSlot = (u32, Option<std::sync::Arc<crate::shadow::Shadow>>);
 /// read stale.
 #[cfg(feature = "diagnostics")]
 pub(crate) static HEAP_VIEWS_ELSEWHERE: AtomicU64 = AtomicU64::new(0);
+/// Buffer views of the heap made again because the copy in place they
+/// showed was taken out of the tables, since the start (for the memory
+/// line).
+pub(crate) static HEAP_VIEWS_REMADE: AtomicU64 = AtomicU64::new(0);
 /// Passes over the view heap's buffer views for shaders that pick them by
 /// index ([`State::heap_buffers`]), and the microseconds they took.
 pub(crate) static HEAP_BUFFER_PASSES: AtomicU64 = AtomicU64::new(0);
@@ -1245,7 +1249,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let BufferSweep { passes, ranges, unwatched, last_spans } = &mut *kept;
     let changed = host.buffer_changes();
     let all = *passes == 0 || (*passes % HEAP_ROUND == 0 && !heap_spread());
-    let slots = if all {
+    let mut slots = if all {
         ranges.clear();
         host.buffer_slots()
     } else if heap_spread() {
@@ -1259,6 +1263,32 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         changed
     };
     *passes += 1;
+    // Slots that show a copy in place that was taken out of the tables
+    // since (the title mapped its memory anew, `Shadow::let_go`) show old
+    // pages: they are made again in this pass, from the copy their view
+    // finds now. Looked for only when such a copy went.
+    {
+        static SEEN: std::sync::Mutex<Option<std::collections::HashMap<usize, u64>>> = std::sync::Mutex::new(None);
+        let now = crate::shadow::in_place_gone();
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let last = seen.get_or_insert_with(Default::default).entry(std::ptr::from_ref(host) as usize).or_insert(0);
+        if *last != now {
+            *last = now;
+            let stale: Vec<u32> = ranges
+                .dense
+                .iter()
+                .filter(|(_, (shadow, ..))| shadow.let_go())
+                .map(|&(slot, _)| slot)
+                .collect();
+            if !stale.is_empty() {
+                HEAP_VIEWS_REMADE.fetch_add(stale.len() as u64, Ordering::Relaxed);
+                host.remake_later(&stale);
+                slots.extend(stale);
+                slots.sort_unstable();
+                slots.dedup();
+            }
+        }
+    }
     // Whether the device was there before the pass: a view that removes
     // it is named below.
     static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1286,9 +1316,17 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         // The copy the slot shows (`buffer_copy`), not the one the
         // view's range alone would find.
         let (shadow, address, len) = crate::descriptor::host::buffer_copy(&view)?;
-        #[cfg(feature = "diagnostics")]
         if host.shows(index, &shadow.buffer) == Some(false) {
+            #[cfg(feature = "diagnostics")]
             HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
+            // With windows over the pool in place, mostly a slot made on one
+            // that was let go since: made again now, from the copy its view
+            // finds (the one just found here).
+            if crate::inplace::views_on() {
+                host.remake_later(&[index]);
+                let _ = host.mirror(index, heap.handle(index)?, true);
+                HEAP_VIEWS_REMADE.fetch_add(1, Ordering::Relaxed);
+            }
         }
         let written = crate::picked::on() && view_kind(&view) == Some(ResourceType::Uav);
         Some(((shadow, address, address + len), written))

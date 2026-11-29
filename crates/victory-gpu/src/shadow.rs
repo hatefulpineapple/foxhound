@@ -53,6 +53,10 @@ pub(crate) struct Shadow {
     copied: Mutex<Copied>,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
+    /// Taken out of the tables while in place, because the title mapped
+    /// its memory anew ([`in_place_let_go`], [`own_views_mapped`]): a
+    /// descriptor slot that shows it is made again ([`in_place_gone`]).
+    gone: std::sync::atomic::AtomicBool,
     /// Ranges shaders of a submission not yet copied back may be writing:
     /// title memory there is older than the copy.
     pending: Mutex<Vec<(usize, usize)>>,
@@ -112,6 +116,10 @@ pub(crate) struct Shadow {
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
     /// CPU allocation for the address directory or one of its arenas.
     address_memory: Option<crate::upload::Reservation>,
+    /// For a window over the page pool in place, the views of our own its
+    /// heap was opened on (`crate::inplace::OwnViews`). Last, so that it
+    /// goes after the buffer and the heap.
+    views: Option<crate::inplace::OwnViews>,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -725,7 +733,7 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
 pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize, (usize, u32, u32))) -> usize {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let mut all: Vec<Arc<Shadow>> = buffers_read().values().filter_map(|e| e.shadow.clone()).collect();
-    all.extend(LOOSE.write().unwrap_or_else(|e| e.into_inner()).values().cloned());
+    all.extend(LOOSE.read().unwrap_or_else(|e| e.into_inner()).values().cloned());
     all.retain(|s| s.place.is_none() && s.watched.load(Ordering::Relaxed) == 1);
     all.sort_by_key(|s| s.id);
     let next = NEXT.load(Ordering::Relaxed);
@@ -3289,7 +3297,7 @@ impl Drop for Shadow {
     fn drop(&mut self) {
         if self.place.is_some() {
             // Never counted with the copies (`Shadow::placed`).
-            crate::inplace::gone(self.window, self.len);
+            crate::inplace::gone(self.window, self.len, self.views.is_some());
             return;
         }
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
@@ -3557,7 +3565,7 @@ static LET_GO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 #[cfg(feature = "diagnostics")]
 pub(crate) fn windows() -> [u64; 3] {
     let asked: u64 = {
-        let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
         loose
             .values()
             .map(|s| {
@@ -3581,7 +3589,7 @@ pub(crate) fn windows() -> [u64; 3] {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn window_use() -> [u64; 8] {
     let mut out = [0u64; 8];
-    let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
     for s in loose.values() {
         let copied = s.copied.lock().unwrap_or_else(|e| e.into_inner());
         let pages = copied.pages.iter().filter(|&&at| at != 0).count() as u64;
@@ -3660,7 +3668,7 @@ pub(crate) fn let_go_idle() {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 6] {
     let (windows, window_bytes) = {
-        let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
         // Each copy once: a window may stand under several keys.
         let mut seen = std::collections::HashSet::new();
         let bytes: u64 = loose
@@ -3746,6 +3754,12 @@ impl Shadow {
         self.place.is_some()
     }
 
+    /// Whether this copy in place was taken out of the tables because the
+    /// title mapped its memory anew (a slot that shows it shows old pages).
+    pub(crate) fn let_go(&self) -> bool {
+        self.gone.load(Ordering::Acquire)
+    }
+
     /// Offset of a title address from the buffer's start.
     pub(crate) fn offset(&self, address: u64) -> u64 {
         address - self.start + self.place.as_ref().map_or(0, |place| place.1)
@@ -3757,7 +3771,7 @@ impl Shadow {
     /// copies does nothing ([`Shadow::update`], [`Shadow::gpu_writes`]).
     fn placed(placed: crate::inplace::Placed, start: u64, len: u64, window: bool) -> Shadow {
         crate::host::name(&placed.buffer, || format!("title memory {start:#x}+{len:#x} in place"));
-        let mut shadow = Shadow::new(placed.buffer, start as *mut u8, placed.gpu, start, len);
+        let mut shadow = Shadow::new(placed.buffer, placed.cpu as *mut u8, placed.gpu, start, len);
         // Not a copy: not counted with them, and nothing asks what the
         // title wrote there.
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
@@ -3765,6 +3779,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.place = Some((placed.heap, placed.bias));
+        shadow.views = placed.views;
         shadow
     }
 
@@ -3796,6 +3811,7 @@ impl Shadow {
             len,
             copied: Mutex::new(Copied { pages: vec![0; pages as usize], ranged: [(0, 0, 0); 2] }),
             watched: AtomicU8::new(0),
+            gone: std::sync::atomic::AtomicBool::new(false),
             pending: Mutex::default(),
             has_pending: std::sync::atomic::AtomicBool::new(false),
             flights: Mutex::default(),
@@ -3817,6 +3833,7 @@ impl Shadow {
             mapped: false,
             place: None,
             address_memory: None,
+            views: None,
         }
     }
 
@@ -5872,6 +5889,123 @@ pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
         .map(|(k, e)| (k.0, e.end - k.0))
 }
 
+/// Windows outside buffers in place, by the 64 KiB pages they cover: the
+/// ones a change of those pages must look at ([`in_place_let_go`],
+/// [`own_views_mapped`]). Looking through `LOOSE` instead for every window
+/// that could reach a remapped page took 1.5-3.4 s a frame of the
+/// runtime's remapping in runs 28 and 31 (135-207 ms in run 24), with the
+/// lock held that texture refreshes wait for. A key may outlive its window
+/// here (the idle sweep lets windows go): it is dropped when a look finds
+/// the window gone. Taken after `LOOSE`.
+static IN_PLACE_PAGES: Mutex<BTreeMap<u64, Vec<(u64, u64)>>> = Mutex::new(BTreeMap::new());
+
+fn page_range(start: u64, end: u64) -> std::ops::Range<u64> {
+    start >> 16..end.div_ceil(1 << 16)
+}
+
+/// Window `key` (start, bytes) is in place: noted on its pages.
+fn index_in_place(key: (u64, u64)) {
+    let mut pages = IN_PLACE_PAGES.lock().unwrap_or_else(|e| e.into_inner());
+    for page in page_range(key.0, key.0 + key.1) {
+        let keys = pages.entry(page).or_default();
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+}
+
+/// Window `key` is no longer in place there.
+fn unindex_in_place(key: (u64, u64)) {
+    let mut pages = IN_PLACE_PAGES.lock().unwrap_or_else(|e| e.into_inner());
+    for page in page_range(key.0, key.0 + key.1) {
+        if let Some(keys) = pages.get_mut(&page) {
+            keys.retain(|k| *k != key);
+            if keys.is_empty() {
+                pages.remove(&page);
+            }
+        }
+    }
+}
+
+/// The windows in place that cover a page of `[at, end)`, each once; those
+/// `map` no longer holds in place are dropped from the index.
+fn in_place_over(map: &BTreeMap<(u64, u64), Arc<Shadow>>, at: u64, end: u64) -> Vec<(u64, u64)> {
+    let mut keys: Vec<(u64, u64)> = Vec::new();
+    {
+        let pages = IN_PLACE_PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, here) in pages.range(page_range(at, end)) {
+            for key in here {
+                if !keys.contains(key) {
+                    keys.push(*key);
+                }
+            }
+        }
+    }
+    let (live, gone): (Vec<_>, Vec<_>) = keys.into_iter().partition(|key| map.get(key).is_some_and(|s| s.place.is_some()));
+    for key in gone {
+        unindex_in_place(key);
+    }
+    live
+}
+
+/// Copies in place taken out of the tables so far ([`Shadow::let_go`]).
+static IN_PLACE_GONE: AtomicU64 = AtomicU64::new(0);
+
+/// How many copies in place were taken out of the tables so far: the pass
+/// over the view heap's buffer views looks for slots that show one when
+/// this changes (`draw.rs`).
+pub(crate) fn in_place_gone() -> u64 {
+    IN_PLACE_GONE.load(Ordering::Acquire)
+}
+
+/// Title memory mapped anew lately, for windows made with no lock held
+/// ([`reads_end`]): a count of such changes, and the last ones (number,
+/// start, end). Written with [`LOOSE`] held for writing.
+static MAPPING_CHANGES: Mutex<(u64, std::collections::VecDeque<(u64, u64, u64)>)> = Mutex::new((0, std::collections::VecDeque::new()));
+
+/// Changes kept: more than come while one window is made.
+const MAPPING_CHANGES_KEPT: usize = 1024;
+
+/// Notes that the title mapped `[at, end)` anew (with [`LOOSE`] held).
+fn note_mapping_change(at: u64, end: u64) {
+    let mut c = MAPPING_CHANGES.lock().unwrap_or_else(|e| e.into_inner());
+    c.0 += 1;
+    let n = c.0;
+    if c.1.len() >= MAPPING_CHANGES_KEPT {
+        c.1.pop_front();
+    }
+    c.1.push_back((n, at, end));
+}
+
+/// The count of changes so far.
+fn mapping_changes_now() -> u64 {
+    MAPPING_CHANGES.lock().unwrap_or_else(|e| e.into_inner()).0
+}
+
+/// Whether a change after `before` touched `[at, end)` (or more came than
+/// are kept, so that it cannot be told).
+fn mapping_changed_since(before: u64, at: u64, end: u64) -> bool {
+    let c = MAPPING_CHANGES.lock().unwrap_or_else(|e| e.into_inner());
+    if c.0 == before {
+        return false;
+    }
+    let oldest = c.1.front().map_or(c.0, |&(n, _, _)| n);
+    oldest > before + 1 || c.1.iter().any(|&(n, a, e)| n > before && a < end && e > at)
+}
+
+/// Marks copies in place as taken out of the tables, then counts them.
+fn mark_gone(gone: &[Arc<Shadow>]) {
+    for shadow in gone {
+        shadow.gone.store(true, Ordering::Release);
+        if shadow.views.is_some() {
+            crate::inplace::views_let_go(shadow.start);
+        }
+    }
+    if !gone.is_empty() {
+        IN_PLACE_GONE.fetch_add(gone.len() as u64, Ordering::AcqRel);
+    }
+}
+
 /// Title memory `[at, at + len)` is about to show something else or be
 /// given up: what is in place there (`crate::inplace`) is taken out of the
 /// tables, so that the next ask makes a copy or opens the memory anew, and
@@ -5881,11 +6015,16 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     let mut gone: Vec<Arc<Shadow>> = Vec::new();
     {
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-        let keys: Vec<(u64, u64)> = map
-            .range((at.saturating_sub(WINDOW), 0)..(end, 0))
-            .filter(|(key, shadow)| shadow.place.is_some() && key.0 + key.1 > at)
-            .map(|(key, _)| *key)
+        note_mapping_change(at, end);
+        let keys: Vec<(u64, u64)> = in_place_over(&map, at, end)
+            .into_iter()
+            // Windows over the pool through views of our own go only when
+            // the title maps other pages there (`own_views_mapped`).
+            .filter(|key| map.get(key).is_some_and(|shadow| shadow.views.is_none()))
             .collect();
+        for key in &keys {
+            unindex_in_place(*key);
+        }
         gone.extend(keys.into_iter().filter_map(|key| map.remove(&key)));
     }
     {
@@ -5898,10 +6037,51 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
         }
     }
     let n = gone.len() as u64;
+    mark_gone(&gone);
     for shadow in gone {
         crate::host::retire(shadow);
     }
     n
+}
+
+/// The title mapped the section's pages from `offset` on at `[at, at +
+/// len)`: windows over the pool in place there (`crate::inplace`, views of
+/// our own) that showed other pages are taken out of the tables, as
+/// [`in_place_let_go`] does, if anything read that part of them; the
+/// others have those pages marked changed, and go at the first ask that
+/// reaches one ([`loose`]). Returns how many were kept (they show those
+/// very pages), how many went, and how many had pages marked.
+pub(crate) fn own_views_mapped(at: u64, len: u64, section: usize, offset: u64) -> (u64, u64, u64) {
+    let end = at.saturating_add(len);
+    let mut gone: Vec<Arc<Shadow>> = Vec::new();
+    let (mut kept, mut marked) = (0, 0);
+    {
+        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        note_mapping_change(at, end);
+        let mut keys = Vec::new();
+        for key in in_place_over(&map, at, end) {
+            let Some(views) = map.get(&key).and_then(|shadow| shadow.views.as_ref()) else { continue };
+            match views.shows(at, len, section, offset) {
+                Some(false) if views.was_read(at, end) => keys.push(key),
+                Some(false) => {
+                    views.mark_changed(at, end);
+                    marked += 1;
+                }
+                Some(true) => kept += 1,
+                None => {}
+            }
+        }
+        for key in &keys {
+            unindex_in_place(*key);
+        }
+        gone.extend(keys.into_iter().filter_map(|key| map.remove(&key)));
+    }
+    let n = gone.len() as u64;
+    mark_gone(&gone);
+    for shadow in gone {
+        crate::host::retire(shadow);
+    }
+    (kept, n, marked)
 }
 
 /// For the in-place census (`crate::inplace`): the title buffers (start,
@@ -5909,7 +6089,7 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
 /// bytes, true).
 pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
     let mut spans: Vec<(u64, u64, bool)> = buffers_read().iter().map(|(key, entry)| (key.0, entry.end - key.0, false)).collect();
-    let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
     spans.extend(loose.keys().map(|&(start, len)| (start, len, true)));
     spans
 }
@@ -6212,7 +6392,7 @@ fn fine() -> bool {
 /// which is copied once for each.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn window_cover() -> u64 {
-    let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
     cover(loose.keys().copied())
 }
 
@@ -6366,11 +6546,26 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         if unsized_ask {
             shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
         }
+        if let Some(views) = shadow.views.as_ref() {
+            views.note_read(address, reads_end(shadow, unsized_ask, address, end));
+        }
     };
+    // What an ask reads of a window: an ask without a length reads to the
+    // window's end.
+    fn reads_end(shadow: &Shadow, unsized_ask: bool, address: u64, end: u64) -> u64 {
+        if unsized_ask { shadow.start + shadow.len } else { end.max(address + 1) }
+    }
+    let reads_to = |shadow: &Shadow| reads_end(shadow, unsized_ask, address, end);
+    // A window over the pool in place whose pages the title mapped anew
+    // where this ask reads (`crate::inplace`, views of our own): it goes,
+    // and a new one is opened below.
+    let stale = |shadow: &Shadow| shadow.views.as_ref().is_some_and(|views| views.changed_in(address, reads_to(shadow)));
     // The window is there already (nearly always): readers share the lock.
     if !(unsized_ask && tails()) && !(any && fine() && !unsized_ask) {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(shadow) = map.get(&named) {
+        if let Some(shadow) = map.get(&named)
+            && !stale(shadow)
+        {
             note(shadow);
             return Some(shadow.clone());
         }
@@ -6388,17 +6583,60 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     } else {
         named
     };
+    if map.get(&(start, len)).is_some_and(|shadow| stale(shadow))
+        && let Some(shadow) = map.remove(&(start, len))
+    {
+        unindex_in_place((start, len));
+        crate::inplace::own_views_let_go_at_ask();
+        mark_gone(std::slice::from_ref(&shadow));
+        crate::host::retire(shadow);
+    }
     if let Some(shadow) = map.get(&(start, len)) {
         note(shadow);
         return Some(shadow.clone());
     }
+    // Made with no lock held: a window takes milliseconds under Wine (views
+    // of the page pool mapped through the wineserver, buffers made), and
+    // every reader of the table waited for it, landings and refreshes among
+    // them (run 62's timeline: landing jobs waiting 17-19 ms at a time on
+    // it). Another thread may make the same window meanwhile: then its is
+    // taken and ours goes. One in place over memory the title mapped anew
+    // meanwhile may show the old pages: made again under the lock, as before.
+    let before = mapping_changes_now();
+    drop(map);
+    let made = make_window(start, len)?;
+    let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(theirs) = map.get(&(start, len)) {
+        let theirs = theirs.clone();
+        drop(map);
+        drop(made);
+        note(&theirs);
+        return Some(theirs);
+    }
+    let made = if made.in_place() && mapping_changed_since(before, start, start + len) {
+        drop(made);
+        make_window(start, len)?
+    } else {
+        made
+    };
+    if made.card.is_some() {
+        carded(&made);
+    }
+    note(&made);
+    map.insert((start, len), made.clone());
+    if made.in_place() {
+        index_in_place((start, len));
+    }
+    Some(made)
+}
+
+/// The window of title memory `[start, start + len)`: in place where it can
+/// be, else a copy ([`reads_end`], which puts it in the table).
+fn make_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
     // In place, if asked for and the window's memory can be opened: the
     // window is the title's own memory, with nothing to copy.
     if let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true)) {
-        let shadow = Arc::new(Shadow::placed(placed, start, len, true));
-        note(&shadow);
-        map.insert((start, len), shadow.clone());
-        return Some(shadow);
+        return Some(Arc::new(Shadow::placed(placed, start, len, true)));
     }
     // One buffer in the card's memory, filled by the CPU through the bus.
     if let Some((buffer, data)) = window_mapped_for(len) {
@@ -6408,10 +6646,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         let mut shadow = Shadow::new(buffer, data, gpu, start, len);
         shadow.window = true;
         shadow.mapped = true;
-        let shadow = Arc::new(shadow);
-        note(&shadow);
-        map.insert((start, len), shadow.clone());
-        return Some(shadow);
+        return Some(Arc::new(shadow));
     }
     let (buffer, data) = host()?.shared_buffer(len)?;
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
@@ -6444,13 +6679,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
     shadow.card = card;
-    let shadow = Arc::new(shadow);
-    if shadow.card.is_some() {
-        carded(&shadow);
-    }
-    note(&shadow);
-    map.insert((start, len), shadow.clone());
-    Some(shadow)
+    Some(Arc::new(shadow))
 }
 
 /// Minimum bucket size for recycled [`exact`] buffers: D3D12 committed

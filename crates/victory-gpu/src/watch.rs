@@ -414,12 +414,70 @@ thread_local! {
     static FOUND: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// Ranges of pages (first, last) the kernel refused to answer about: not
+/// write-watched memory of one reservation. They are not asked about
+/// again until a mapping in them changes ([`title_memory_changed`]), or
+/// ten seconds have passed. Under Wine every such asking still took about
+/// 1.3 ms, and with the title's views kept in the books (soft views) all
+/// of them were refused: 258 a frame in kc/foxhound run 35, 325 ms of the
+/// threads' time a frame. A refused range goes to the guards, which is
+/// right for any memory, so a range kept here too long only costs that.
+static REFUSED: Mutex<(u64, BTreeMap<usize, usize>)> = Mutex::new((0, BTreeMap::new()));
+
+fn refused() -> std::sync::MutexGuard<'static, (u64, BTreeMap<usize, usize>)> {
+    let mut r = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+    let now = crate::host::now_ms();
+    if now >= r.0 + 10_000 {
+        r.0 = now;
+        r.1.clear();
+    }
+    r
+}
+
+/// Whether `[first, last)` was refused already.
+fn was_refused(first: usize, last: usize) -> bool {
+    let r = refused();
+    r.1.range(..=first).next_back().is_some_and(|(&a, &b)| a <= first && last <= b)
+}
+
+/// `[first, last)` was refused.
+fn note_refused(first: usize, last: usize) {
+    refused().1.insert(first, last);
+}
+
+/// Mappings in pages `[first, last)` changed: refusals there are forgotten.
+fn forget_refused(first: usize, last: usize) {
+    let mut r = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+    if r.1.is_empty() {
+        return;
+    }
+    let gone: Vec<usize> = r.1.range(..last).filter(|&(_, &b)| b > first).map(|(&a, _)| a).collect();
+    for a in gone {
+        r.1.remove(&a);
+    }
+}
+
 /// The pages of `[first, last)` the kernel says were written since it was
 /// last asked, in order, each once, with their written parts; `None` if the range is not write-watched
 /// memory of one reservation. The caller holds the range ([`Asking`]).
 fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
+    if was_refused(first, last) {
+        #[cfg(feature = "diagnostics")]
+        tally(10, 1);
+        return None;
+    }
+    // A view of the title's pages (the runtime's books say so, with no
+    // question to the system) is never write-watched: the system refuses it,
+    // and under Wine even the refusal waits on its one lock for the address
+    // space (216 of 219 askings a frame were refusals, run 62; the submitting
+    // thread's askings 633 ms in 2 seconds, run 66). Not asked.
+    if !matches!(crate::inplace::cover(first * PAGE, (last - first) * PAGE), crate::inplace::Cover::None) {
+        #[cfg(feature = "diagnostics")]
+        tally(10, 1);
+        return None;
+    }
     FOUND.with(|found| {
         let mut found = found.borrow_mut();
         let mut count = (last - first) * PAGE / KERNEL_PAGE;
@@ -446,6 +504,7 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
             tally(11, started.elapsed().as_nanos() as u64);
         }
         if failed {
+            note_refused(first, last);
             return None;
         }
         #[cfg(feature = "diagnostics")]
@@ -2352,7 +2411,8 @@ static GUARDS: Mutex<Guards> = Mutex::new(Guards {
 });
 
 /// The guards' lock, with what faults opened without it settled first
-/// ([`settle`]).
+/// ([`settle`]), and the views made real while it was held elsewhere opened
+/// ([`title_memory_made_real`]).
 fn guards() -> std::sync::MutexGuard<'static, Guards> {
     let mut g = match GUARDS.try_lock() {
         Ok(g) => g,
@@ -2361,7 +2421,25 @@ fn guards() -> std::sync::MutexGuard<'static, Guards> {
         Err(std::sync::TryLockError::WouldBlock) => waited(3, || GUARDS.lock().unwrap_or_else(|e| e.into_inner())),
     };
     settle(&mut g);
+    open_made_real(&mut g);
     g
+}
+
+/// Views the runtime made real while the guards' lock was held elsewhere
+/// ([`title_memory_made_real`]): `(from, to)`, opened by the next to take it.
+static MADE_REAL: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+/// Whether [`MADE_REAL`] holds any.
+static MADE_REAL_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Opens the views in [`MADE_REAL`].
+fn open_made_real(g: &mut Guards) {
+    if !MADE_REAL_ANY.swap(false, std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let made = std::mem::take(&mut *MADE_REAL.lock().unwrap_or_else(|e| e.into_inner()));
+    for (from, to) in made {
+        open(g, from, to);
+    }
 }
 
 /// The 4 KiB pages of title memory that what shaders wrote was put into,
@@ -3637,6 +3715,7 @@ fn allocation_end(at: usize, inside: usize) -> usize {
 /// Tells what keeps track of what title memory shows; the guards, with no
 /// block of the range known unmapped.
 fn title_memory_changed(at: usize, len: usize) -> std::sync::MutexGuard<'static, Guards> {
+    forget_refused(at / PAGE, at.saturating_add(len).div_ceil(PAGE));
     // A placed texture there arrives, goes or changes with no descriptor
     // written.
     crate::descriptor::host::remapped(at, len);
@@ -3723,6 +3802,12 @@ pub struct SoftViews {
     /// `(true, bytes copied)`; else `(false, n)`: the next `n` bytes (up to
     /// `bytes`) are in no such view, and are read as other memory is.
     pub read: fn(usize, *mut u8, usize) -> (bool, usize),
+    /// `(address, from, bytes)`: [`SoftViews::read`] the other way: if such
+    /// a view holds `address`, copies bytes from `from` into its pages, to
+    /// the view's end at most, and says `(true, bytes copied)`; else
+    /// `(false, n)`: the next `n` bytes are in no such view, or its pages
+    /// could not be reached, and are written as other memory is.
+    pub write: fn(usize, *const u8, usize) -> (bool, usize),
     /// `(address, bytes)`: the parts of the range such views show, in
     /// order, those that touch as one: `(address, bytes)`.
     pub runs: fn(usize, usize) -> Vec<(usize, usize)>,
@@ -3770,12 +3855,32 @@ pub fn soft_view_guards() -> [u64; 2] {
 /// ([`open`]): all of them count as written at the next asking. Called when
 /// the view is there (as [`title_memory_remapped`] is), with the runtime's
 /// lock on its views held.
+///
+/// It never waits for the guards' lock: held elsewhere, the view is opened
+/// by the next to take it ([`guards`]), which every asking does first. Waiting
+/// here, with the runtime's lock held, the whole process stood still 76 s
+/// into run 91: a thread that holds the guards and touches a view kept in
+/// the books faults, and the handler has the runtime make it real (Rust's
+/// lock is not taken twice by one thread), or holds the guards and asks the
+/// runtime for a view made real while another holds the runtime's lock and
+/// waits here.
 pub fn title_memory_made_real(at: usize, len: usize) {
     if len == 0 {
         return;
     }
-    let mut g = guards();
-    open(&mut g, at, at.saturating_add(len));
+    let to = at.saturating_add(len);
+    let mut g = match GUARDS.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            MADE_REAL.lock().unwrap_or_else(|e| e.into_inner()).push((at, to));
+            MADE_REAL_ANY.store(true, std::sync::atomic::Ordering::Release);
+            return;
+        }
+    };
+    settle(&mut g);
+    open_made_real(&mut g);
+    open(&mut g, at, to);
 }
 
 /// Registers the handler that takes writes to guarded blocks, once, ahead
@@ -3986,6 +4091,19 @@ pub(crate) mod test_books {
                     // SAFETY: the test's pages hold the view's bytes, and
                     // its `to` as many as it asked for.
                     unsafe { std::ptr::copy_nonoverlapping((pages + (at - base)) as *const u8, to, n) };
+                    return (true, n);
+                }
+                let next = views.iter().filter(|view| view.2 != 0).map(|view| view.0).filter(|&base| base > at).min();
+                (false, next.map_or(len, |next| (next - at).min(len)))
+            },
+            write: |at, from, len| {
+                let views = IN_BOOKS.lock().unwrap_or_else(|e| e.into_inner());
+                let held = |view: &&(usize, usize, usize)| view.2 != 0 && (view.0..view.0 + view.1).contains(&at);
+                if let Some(&(base, bytes, pages)) = views.iter().find(held) {
+                    let n = (base + bytes - at).min(len);
+                    // SAFETY: the test's pages hold the view's bytes, and
+                    // its `from` as many as it gave.
+                    unsafe { std::ptr::copy_nonoverlapping(from, (pages + (at - base)) as *mut u8, n) };
                     return (true, n);
                 }
                 let next = views.iter().filter(|view| view.2 != 0).map(|view| view.0).filter(|&base| base > at).min();
@@ -5017,7 +5135,13 @@ mod tests {
         };
         assert_eq!(view.Value as usize, soft);
         IN_BOOKS.lock().unwrap().retain(|view| view.0 != soft);
-        title_memory_made_real(soft, SIZE);
+        // Told while this thread holds the guards (a fault taken by a thread
+        // that holds them, run 91): no wait, and the next to take them opens
+        // the views.
+        {
+            let _held = guards();
+            title_memory_made_real(soft, SIZE);
+        }
         assert!(writable(soft));
         assert_eq!(guard(real, real + SIZE), Some(blocks(real)));
         assert_eq!(guard(soft, soft + SIZE), Some(blocks(soft)));
