@@ -68,11 +68,29 @@ const SPARE_KEPT: usize = 64;
 const STAGING_KEPT: usize = 8;
 /// How many are kept now.
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
+static TIGHT_LOCAL_BUDGET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// DXGI process budget headroom, not total adapter-free VRAM. Hysteresis keeps a
+/// burst of transient allocations from repeatedly trimming and refilling the pool.
+fn tight_local_budget(was_tight: bool, memory: Option<[u64; 4]>) -> bool {
+    let Some([budget, used, ..]) = memory.filter(|m| m[0] != 0) else { return was_tight };
+    budget.saturating_sub(used) <= if was_tight { 3072 << 20 } else { 2560 << 20 }
+}
+
+fn texture_limits(limit: usize, ahead: usize, tight: bool) -> (usize, usize) {
+    if tight { (limit.min(SPARE), ahead.min(limit).min(1)) } else { (limit, ahead.min(limit)) }
+}
 
 /// Sets how many empty blocks stay, by the card's memory (budget and use):
 /// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`].
 /// Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let tight = *ENABLED.get_or_init(|| std::env::var_os("VICTORY_HEADROOM_SPARES").is_some_and(|v| v == "1"))
+        && tight_local_budget(TIGHT_LOCAL_BUDGET.load(Ordering::Relaxed), memory);
+    if tight != TIGHT_LOCAL_BUDGET.swap(tight, Ordering::Relaxed) {
+        tracing::info!(tight, "texture spare headroom policy changed");
+    }
     let pressure = crate::residency::pressured();
     let limit = spares(memory, crate::host::keep_freed() && !pressure);
     SPARES.store(limit, Ordering::Relaxed);
@@ -80,7 +98,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     // A full pool can become idle while another subsystem needs the VRAM.
     // A busy allocator observes the new limit on its next allocation or tick.
     if let Ok(mut pool) = TEXTURES.try_lock() {
-        pool.reclaim(tick, limit, true);
+        pool.reclaim(tick, texture_limits(limit, 0, tight).0, true);
     }
     if let Ok(mut pool) = STAGING.try_lock() {
         let staging_limit = if crate::residency::critical_commit() {
@@ -157,7 +175,8 @@ impl Ripe {
     fn now() -> Ripe {
         let (started, finished) = crate::host::submissions();
         // Not more than are kept ([`room`]): they would go and be made again.
-        Ripe { started, finished, ahead: ahead().min(SPARES.load(Ordering::Relaxed)) }
+        let (_, ahead) = texture_limits(SPARES.load(Ordering::Relaxed), ahead(), TIGHT_LOCAL_BUDGET.load(Ordering::Relaxed));
+        Ripe { started, finished, ahead }
     }
 
     fn is<B>(self, block: &Block<B>) -> bool {
@@ -1052,11 +1071,47 @@ mod tests {
     }
 
     #[test]
+    fn headroom_spares_use_only_local_budget_and_do_not_flap() {
+        let sample = |free: u64| Some([16u64 << 30, (16u64 << 30) - (free << 20), 0, u64::MAX]);
+        assert!(!tight_local_budget(false, sample(2600)));
+        assert!(tight_local_budget(false, sample(2560)));
+        assert!(tight_local_budget(true, sample(3000)));
+        assert!(!tight_local_budget(true, sample(3073)));
+        assert!(tight_local_budget(true, None));
+        assert!(!tight_local_budget(false, Some([0, 0, 0, 0])));
+        assert!(tight_local_budget(false, Some([100, 101, 0, 0])));
+    }
+
+    #[test]
     fn empty_blocks_stay_while_the_card_has_room() {
         assert_eq!(spares(Some([100, 84, 0, 0]), true), SPARE_KEPT);
         assert_eq!(spares(Some([100, 85, 0, 0]), true), SPARE);
         assert_eq!(spares(Some([100, 10, 0, 0]), false), SPARE);
         assert_eq!(spares(None, true), SPARE);
+    }
+
+    #[test]
+    fn tight_texture_pool_keeps_demand_and_retirement_but_drops_empty_heaps() {
+        let (limit, ahead) = texture_limits(SPARE_KEPT, 12, true);
+        assert_eq!(texture_limits(SPARE_KEPT, 12, false), (SPARE_KEPT, 12));
+        assert_eq!(texture_limits(SPARE_KEPT, 0, true).1, 0);
+        let ripe = Ripe { started: 10, finished: 9, ahead };
+        let mut pool = Pool::<u32>::new(SPARE_KEPT, BLOCK);
+        let alloc = |pool: &mut Pool<u32>| pool.take_ripe(BLOCK, 65536, 0, ripe, || Some(1)).unwrap().0;
+        let live = alloc(&mut pool);
+        let retired = alloc(&mut pool);
+        pool.give(retired, 0);
+        for _ in 0..10 { pool.add(2, 0); }
+        pool.reclaim(REST - 1, limit, true);
+        assert_eq!(pool.blocks(), 2 + SPARE);
+        let next = alloc(&mut pool);
+        assert_ne!(next.block, live.block);
+        assert_ne!(next.block, retired.block);
+        assert_eq!(pool.resting.len(), 1);
+        pool.give(next, REST);
+        pool.give(live, REST);
+        pool.reclaim(2 * REST, 0, true);
+        assert_eq!(pool.blocks(), 0);
     }
 
     #[test]
