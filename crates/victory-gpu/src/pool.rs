@@ -68,6 +68,10 @@ const SPARE_KEPT: usize = 64;
 const STAGING_KEPT: usize = 8;
 /// How many are kept now.
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
+/// How many empty texture blocks stay now, the headroom cap applied
+/// ([`room`]): the texture pool's own [`Pool::spares`], so its allocation
+/// path ([`Pool::rested`]) honors the cap between the once-a-second ticks.
+static TEXTURES_SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 static TIGHT_LOCAL_BUDGET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// DXGI process budget headroom, not total adapter-free VRAM. Hysteresis keeps a
@@ -94,11 +98,13 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     let pressure = crate::residency::pressured();
     let limit = spares(memory, crate::host::keep_freed() && !pressure);
     SPARES.store(limit, Ordering::Relaxed);
+    let tex_limit = texture_limits(limit, 0, tight).0;
+    TEXTURES_SPARES.store(tex_limit, Ordering::Relaxed);
     let tick = now();
     // A full pool can become idle while another subsystem needs the VRAM.
     // A busy allocator observes the new limit on its next allocation or tick.
     if let Ok(mut pool) = TEXTURES.try_lock() {
-        pool.reclaim(tick, texture_limits(limit, 0, tight).0, true);
+        pool.reclaim(tick, tex_limit, true);
     }
     if let Ok(mut pool) = STAGING.try_lock() {
         let staging_limit = if crate::residency::critical_commit() {
@@ -295,12 +301,22 @@ struct Pool<B> {
     most: usize,
     block_size: u64,
     retry_growth_at: u64,
+    /// Where [`Pool::rested`] reads how many empty blocks stay: the texture
+    /// pool has its own ([`TEXTURES_SPARES`], the headroom cap applied),
+    /// the others share [`SPARES`].
+    spares: &'static AtomicUsize,
 }
 
 impl<B: Clone> Pool<B> {
     /// `block_size` 0: [`texture_block`].
     const fn new(most: usize, block_size: u64) -> Pool<B> {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), resting_bytes: 0, spare: 0, most, block_size, retry_growth_at: 0 }
+        Self::new_with_spares(most, block_size, &SPARES)
+    }
+
+    /// [`Pool::new`]; `spares`: where [`Pool::rested`] reads the empty-block
+    /// cap (see [`Pool::spares`]).
+    const fn new_with_spares(most: usize, block_size: u64, spares: &'static AtomicUsize) -> Pool<B> {
+        Pool { blocks: Vec::new(), resting: VecDeque::new(), resting_bytes: 0, spare: 0, most, block_size, retry_growth_at: 0, spares }
     }
 
     fn size(&self) -> u64 {
@@ -419,7 +435,7 @@ impl<B: Clone> Pool<B> {
     /// Makes the pieces that rested long enough free, and lets go of empty
     /// blocks past [`SPARE`].
     fn rested(&mut self, now: u64) {
-        self.reclaim(now, SPARES.load(Ordering::Relaxed), false);
+        self.reclaim(now, self.spares.load(Ordering::Relaxed), false);
     }
 
     fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) {
@@ -462,7 +478,7 @@ struct Upload(ID3D12Resource, *mut u8);
 // SAFETY: the mapping is written by the owners of its pieces, each its own.
 unsafe impl Send for Upload {}
 
-static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT, 0));
+static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new_with_spares(SPARE_KEPT, 0, &TEXTURES_SPARES));
 static PC_TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(STAGING_KEPT, PC_BLOCK));
 static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT, BLOCK));
 
@@ -1112,6 +1128,27 @@ mod tests {
         pool.give(live, REST);
         pool.reclaim(2 * REST, 0, true);
         assert_eq!(pool.blocks(), 0);
+    }
+
+    /// The allocation path (`rested`) reads the pool's own spares atomic, so
+    /// the headroom cap holds between the once-a-second `room` ticks: with
+    /// the global `SPARES` at 2, a texture pool told 0 lets every empty
+    /// block go, and one told 2 keeps two of five.
+    #[test]
+    fn rested_reads_the_pools_own_spares_not_the_global() {
+        static OWN: AtomicUsize = AtomicUsize::new(0);
+        let mut pool: Pool<u32> = Pool::new_with_spares(SPARE_KEPT, BLOCK, &OWN);
+        for i in 0..5 { pool.add(i, 0); }
+        pool.reclaim(0, SPARE_KEPT, true);
+        assert_eq!(pool.blocks(), 5);
+        OWN.store(0, Ordering::Relaxed);
+        pool.rested(0);
+        assert_eq!(pool.blocks(), 0, "the global SPARES (2) would have kept two");
+        for i in 0..5 { pool.add(i, 0); }
+        pool.reclaim(0, SPARE_KEPT, true);
+        OWN.store(2, Ordering::Relaxed);
+        pool.rested(0);
+        assert_eq!(pool.blocks(), 2);
     }
 
     #[test]
