@@ -62,6 +62,17 @@ fn chain_flags(tearing: bool) -> DXGI_SWAP_CHAIN_FLAG {
     if tearing { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
 }
 
+/// The Present failure that stands after the tearing fallback: the retry's
+/// result when a retry ran, the first call's otherwise. `None` when a frame
+/// was shown (the first call succeeded, or the fallback without tearing did).
+fn present_failure(
+    first: windows::core::HRESULT,
+    retry: Option<windows::core::HRESULT>,
+) -> Option<windows::core::HRESULT> {
+    let last = retry.unwrap_or(first);
+    last.is_err().then_some(last)
+}
+
 impl Host {
     /// Shows `texture`, which is in `state` (a host state) and stays in it,
     /// as frame `frame` (saved if captures are on). `None` if nothing was
@@ -370,6 +381,7 @@ impl Host {
             let mut showing = crate::timeline::span("the host's Present");
             // A first start's frames that lack the pipelines being made: the
             // last whole picture stays (`crate::pipeline::hold_present`).
+            let mut failure = None;
             if !crate::pipeline::hold_present() {
                 // Frame generation: the frame's markers, constants and tags.
                 let presenting = crate::streamline::present_begins(
@@ -382,20 +394,32 @@ impl Host {
                 );
                 let called = crate::streamline::present_called(&presenting);
                 let shown = p.swap_chain.Present(0, if p.presents_tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) });
+                let mut retry = None;
                 if shown.is_err() && p.presents_tearing {
                     // Refused (full screen, say): at the next refresh from here on.
                     tracing::warn!(error = ?shown, "a present shown at once was refused: frames wait for the refresh from here on");
                     p.presents_tearing = false;
-                    let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+                    retry = Some(p.swap_chain.Present(0, DXGI_PRESENT(0)));
                 }
                 crate::streamline::present_returned(called);
                 crate::streamline::present_ends(presenting);
+                failure = present_failure(shown, retry);
+                if let Some(hr) = failure {
+                    tracing::warn!(
+                        hresult = format_args!("{:#010x}", hr.0 as u32),
+                        frame,
+                        "the host's Present failed; no frame was shown"
+                    );
+                }
             }
             showing.next("the frame meter");
             #[cfg(feature = "diagnostics")]
             p.panel.frame(p.meter.line_due());
             p.meter.frame(p.hwnd);
             showing.end();
+            if failure.is_some() {
+                return None;
+            }
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
             #[cfg(not(feature = "diagnostics"))]
@@ -498,5 +522,27 @@ impl Host {
                 panel: panel::Panel::new(),
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Which Present failure stands after the tearing fallback: a shown
+    /// frame is `None`; a failed last call keeps its own HRESULT.
+    #[test]
+    fn the_last_present_failure_stands() {
+        use windows::Win32::Foundation::S_OK;
+        use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_NOT_CURRENTLY_AVAILABLE};
+        // Shown at once (with or without tearing): no failure, no retry.
+        assert_eq!(super::present_failure(S_OK, None), None);
+        // Refused with tearing, shown by the fallback without it.
+        assert_eq!(super::present_failure(DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, Some(S_OK)), None);
+        // The fallback failed too: the retry's HRESULT stands, not the first.
+        assert_eq!(
+            super::present_failure(DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, Some(DXGI_ERROR_DEVICE_REMOVED)),
+            Some(DXGI_ERROR_DEVICE_REMOVED)
+        );
+        // Failed without tearing (no retry): the first call's HRESULT stands.
+        assert_eq!(super::present_failure(DXGI_ERROR_DEVICE_REMOVED, None), Some(DXGI_ERROR_DEVICE_REMOVED));
     }
 }
