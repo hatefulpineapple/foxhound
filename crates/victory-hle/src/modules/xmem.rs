@@ -1532,14 +1532,20 @@ fn alias(to: u64, from: u64, len: u64) -> bool {
 /// ([`alias_runs`]), else a view per page; `lazy`: the views are kept in the
 /// books alone ([`soft_views`]), a page each.
 fn alias_as(to: u64, from: u64, len: u64, runs_in_one: bool, lazy: bool) -> bool {
-    let (to, from, len) = (to as usize, from as usize, len as usize);
-    let lazy = lazy.then_some(Soft::NotedCopies);
     let _busy = Busy::begin();
     // As in `XMemMapPhysicalPages`: no read in place meets the gap (taken
     // before the views, as there).
     let _changing = victory_gpu::title_memory_remapping();
     let mut physical = physical();
-    unmap(&mut physical, to, len);
+    alias_held(to, from, len, runs_in_one, lazy, &mut physical)
+}
+
+/// [`alias_as`] with the change of mapping and [`PHYSICAL`] already held
+/// ([`alias_all`], `VICTORY_MAP_ONCE=1`): one range of the call.
+fn alias_held(to: u64, from: u64, len: u64, runs_in_one: bool, lazy: bool, physical: &mut Held) -> bool {
+    let (to, from, len) = (to as usize, from as usize, len as usize);
+    let lazy = lazy.then_some(Soft::NotedCopies);
+    unmap(physical, to, len);
     if from == 0 {
         return true;
     }
@@ -1550,7 +1556,7 @@ fn alias_as(to: u64, from: u64, len: u64, runs_in_one: bool, lazy: bool) -> bool
             let Some(slice) = physical.slice_at(from + k) else {
                 return false;
             };
-            if !place(&mut physical, to + k, PAGE, slice, lazy) {
+            if !place(physical, to + k, PAGE, slice, lazy) {
                 return false;
             }
         }
@@ -1583,8 +1589,8 @@ fn alias_as(to: u64, from: u64, len: u64, runs_in_one: bool, lazy: bool) -> bool
             let base = to + k * PAGE;
             let len = run * PAGE;
             let one = run > 1
-                && if one_placeholder(&mut physical, base, len) {
-                    if !map(&mut physical, base, len, slices[k].clone()) {
+                && if one_placeholder(physical, base, len) {
+                    if !map(physical, base, len, slices[k].clone()) {
                         return false;
                     }
                     true
@@ -1593,11 +1599,11 @@ fn alias_as(to: u64, from: u64, len: u64, runs_in_one: bool, lazy: bool) -> bool
                     // one placeholder the title reserved, which is cut there
                     // (else nothing is changed, and it goes page by page).
                     (k..k + run).all(|page| !physical.holes.contains_key(&(to + page * PAGE)))
-                        && map_as(&mut physical, base, len, slices[k].clone(), true)
+                        && map_as(physical, base, len, slices[k].clone(), true)
                 };
             if !one {
                 for page in k..k + run {
-                    if !map(&mut physical, to + page * PAGE, PAGE, slices[page].clone()) {
+                    if !map(physical, to + page * PAGE, PAGE, slices[page].clone()) {
                         return false;
                     }
                 }
@@ -1607,7 +1613,7 @@ fn alias_as(to: u64, from: u64, len: u64, runs_in_one: bool, lazy: bool) -> bool
         return found;
     }
     for (k, slice) in slices.into_iter().enumerate() {
-        if !place(&mut physical, to + k * PAGE, PAGE, slice, lazy) {
+        if !place(physical, to + k * PAGE, PAGE, slice, lazy) {
             return false;
         }
     }
@@ -1689,9 +1695,42 @@ fn alias_runs() -> bool {
 
 /// [`map_alias`] of many ranges, in order.
 pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
+    if map_once() {
+        // The notes of the whole call go to the texture pass's queue at its
+        // end, under one taking of its lock (`VICTORY_MAP_ONCE=1`).
+        return victory_gpu::title_memory_notes_gathered(|| map_aliases_inner(ranges));
+    }
+    map_aliases_inner(ranges)
+}
+
+/// Whether a page-mapping copy's call takes the change of mapping and
+/// [`PHYSICAL`] once for all its ranges on the one-thread path, and gathers
+/// the texture pass's notes at its end (`VICTORY_MAP_ONCE=1`; off by
+/// default). Each range's locks were the worst frame while the world
+/// streams: 300-555 ms where the batched call took 170-210 (PR 3850).
+fn map_once() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_MAP_ONCE").is_some_and(|v| v == "1"));
+    *ON
+}
+
+/// Every range of one call under one change of mapping and one [`PHYSICAL`]
+/// ([`map_once`], the one-thread path): each range as [`alias_as`] alone.
+fn alias_all(ranges: &[(u64, u64, u64)]) -> bool {
+    let _busy = Busy::begin();
+    let _changing = victory_gpu::title_memory_remapping();
+    let mut physical = physical();
+    let runs = alias_runs();
+    let lazy = soft_views() & SOFT_COPIES != 0;
+    ranges.iter().all(|&(to, from, len)| alias_held(to, from, len, runs, lazy, &mut physical))
+}
+
+fn map_aliases_inner(ranges: &[(u64, u64, u64)]) -> bool {
     let _costed = Costed::begin(None);
     lift_thread();
     if side_by_side() <= 1 {
+        if map_once() {
+            return alias_all(ranges);
+        }
         return ranges.iter().all(|&(to, from, len)| alias(to, from, len));
     }
     // By the page: the address, and the one whose page it is to show.
