@@ -238,6 +238,20 @@ fn screens_first() -> bool {
     !screen_budget().is_zero()
 }
 
+/// `VICTORY_PIPELINE_WAIT_ALL` (on; `0` off): every draw waits for its
+/// pipeline as passes over the screen do ([`screen_budget`], 10 s a frame),
+/// instead of being dropped once the frame's half second of budget is spent.
+/// Dropped, a draw is missing from the picture until a worker has made its
+/// pipeline: whole stands of trees went from the islands for about a second
+/// and came back (user's clip, 2026-11-30), as bodies did before the
+/// character waits. A hitch once (the library has the pipeline the next
+/// run) against a picture with things missing. The screen budget is shared
+/// per frame, so the waits stay under the title's 30 s watchdog.
+fn wait_all() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_ALL").is_none_or(|v| v != "0"))
+}
+
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
 
@@ -312,7 +326,7 @@ fn shared_budget() -> bool {
 
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
-    let screen = p.screen && screens_first();
+    let screen = (p.screen || (p.graphics.is_some() && wait_all())) && screens_first();
     let budget = if screen { screen_budget() } else { wait_budget() };
     if budget.is_zero() {
         return;
