@@ -54,6 +54,8 @@ mod smem;
 
 mod flow;
 
+mod trips;
+
 mod export;
 
 mod integer;
@@ -129,6 +131,9 @@ pub(crate) struct Lowered {
     /// Whether the program declares D3D12's early depth-stencil test.
     #[cfg(test)]
     pub early_depth: bool,
+    /// Each loop's iteration limit, by header in block order.
+    #[cfg(test)]
+    pub loop_caps: Vec<u32>,
 }
 
 pub(crate) struct Parts<'a> {
@@ -464,6 +469,11 @@ struct Lower<'a> {
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
+    /// Loop headers whose trip count the program fixes, with that count
+    /// ([`trips::constant_trip`]): above the stage's cap, it is theirs.
+    trips: HashMap<usize, u32>,
+    #[cfg(test)]
+    loop_caps: Vec<u32>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
 }
@@ -1489,6 +1499,9 @@ impl<'a> Lower<'a> {
             section_out: HashSet::new(),
             code_table: None,
             counters: HashMap::new(),
+            trips: HashMap::new(),
+            #[cfg(test)]
+            loop_caps: Vec::new(),
             abort: None,
         }
     }
@@ -1549,6 +1562,7 @@ impl<'a> Lower<'a> {
                 self.counters.insert(b, (phi, Vec::new()));
             }
         }
+        self.find_trips();
         self.cur = self.s.entry;
         self.find_sections();
         self.inputs()?;
@@ -1625,6 +1639,8 @@ impl<'a> Lower<'a> {
             wave_ops: self.s.flags & flags::WAVE_OPS != 0,
             #[cfg(test)]
             early_depth: self.s.flags & flags::EARLY_DEPTH_STENCIL != 0,
+            #[cfg(test)]
+            loop_caps: self.loop_caps,
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,
