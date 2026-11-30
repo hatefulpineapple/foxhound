@@ -703,6 +703,7 @@ mod tests {
     /// live, and not after.
     #[test]
     fn a_pooled_texture_and_its_block_are_in_the_book() {
+        let _serial = crate::pool::POOL_GLOBAL_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let Some(host) = crate::host::host() else { return };
         FORCED.store(true, Ordering::Relaxed);
         let desc = D3D12_RESOURCE_DESC {

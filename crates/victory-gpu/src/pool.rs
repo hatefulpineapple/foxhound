@@ -1026,6 +1026,12 @@ unsafe fn texture_in_with(
     }
 }
 
+/// Tests that touch the global texture/staging pools share them: one test's
+/// reclaim or new block changes another's count. Run them one at a time
+/// (also `book::a_pooled_texture_and_its_block_are_in_the_book`).
+#[cfg(test)]
+pub(crate) static POOL_GLOBAL_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1258,6 +1264,7 @@ mod tests {
     /// before; its staging piece begins as zeros.
     #[test]
     fn a_texture_gives_its_piece_back_when_it_goes() {
+        let _serial = POOL_GLOBAL_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let Some(host) = crate::host::host() else { return };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -1312,6 +1319,7 @@ mod tests {
 
     #[test]
     fn a_pc_texture_gives_its_piece_back_when_it_goes() {
+        let _serial = POOL_GLOBAL_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let Some(host) = crate::host::host() else { return };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
