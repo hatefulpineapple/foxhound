@@ -798,9 +798,52 @@ fn ask_thread_priority() {
     }
 }
 
+/// Whether the view memory a submission refreshes is guarded beside the asking that [`ask_first`]
+/// begins ([`guard_ahead`] on one of our helpers while the asking thread asks), and both beside the
+/// submitting thread's planning (`VICTORY_GUARD_FIRST=1`, on by default; `0`: guarded on the
+/// submitting thread after the asking is waited for, as before; `ab`: on and off by turns every 20
+/// seconds, said in the log). The submitting thread still calls [`guard_ahead`] where it did, and
+/// finds the ranges published.
+///
+/// Why: guarding them (the other views of each written block made read-only, a `VirtualProtect`
+/// each) was 11 % of the submitting thread, ~4.8 ms a frame (RTX 4070, Ryzen 5 5600X, Series S,
+/// 2026-11-30), all after the wait for the asking. Made after the asking on its thread, it only
+/// lengthened the wait (the planning beside it is shorter than the asking); beside the asking, the
+/// asking, its wait and the guarding went from 8.9 to 8.1 ms a frame, the submitting thread ~0.9 ms
+/// less (23 of 26 neighbouring 20 s windows, `ab`), the frame median ~0.5 ms (18 of 26). The kernel
+/// does part of both under one lock of the process's memory.
+///
+/// What changes: the guarding is made a little earlier in the submission, as the asking is with
+/// [`first`]. The asking is of write-watched memory and the guarding of view memory, so neither holds
+/// the other's pages. A block written after it is not published and is guarded by its own refresh,
+/// as [`guard_ahead`] leaves it now.
+pub(crate) fn guard_first() -> bool {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    // 0 off, 1 on, 2 by turns.
+    let mode = *MODE.get_or_init(|| match std::env::var("VICTORY_GUARD_FIRST").ok().as_deref().map(str::trim) {
+        Some("0") => 0,
+        Some("ab") => {
+            tracing::info!("view memory guarded on the asking thread by turns, 20 seconds each (VICTORY_GUARD_FIRST=ab)");
+            2
+        }
+        _ => 1,
+    });
+    if mode != 2 {
+        return mode == 1;
+    }
+    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+    let unix_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+    let on = (unix_ms / 20_000).is_multiple_of(2);
+    if STATE.swap(u8::from(on), std::sync::atomic::Ordering::Relaxed) != u8::from(on) {
+        tracing::info!("guard-first switch {unix_ms} {}", if on { "on" } else { "off" });
+    }
+    on
+}
+
 /// [`ask_once`] of `ranges`, begun on the thread kept for it ([`first`]);
-/// here and now if there is no such thread.
-pub(crate) fn ask_first(ranges: Vec<(usize, usize)>) -> AskedFirst {
+/// here and now if there is no such thread. Then [`guard_ahead`] of `guarded`
+/// there ([`guard_first`]; empty: none).
+pub(crate) fn ask_first(ranges: Vec<(usize, usize)>, guarded: Vec<(usize, usize)>) -> AskedFirst {
     type Job = Box<dyn FnOnce() + Send>;
     static THREAD: std::sync::OnceLock<Option<Mutex<std::sync::mpsc::Sender<Job>>>> = std::sync::OnceLock::new();
     let done = std::sync::Arc::new((Mutex::new(false), Condvar::new()));
@@ -809,7 +852,15 @@ pub(crate) fn ask_first(ranges: Vec<(usize, usize)>) -> AskedFirst {
         ask_thread_priority();
         // (However it ends, the submission that waits goes on: where no
         // asking stands it makes its own.)
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ask_once(&ranges)));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if guarded.is_empty() {
+                ask_once(&ranges);
+            } else {
+                // Beside each other: the asking is of write-watched memory, the guarding of view memory
+                // (`guard_ahead` keeps only that), so neither waits for the other's pages.
+                crate::shadow::wide_run(vec![Box::new(move || ask_once(&ranges)), Box::new(move || guard_ahead(&guarded))]);
+            }
+        }));
         *told.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
         told.1.notify_all();
     });
@@ -4365,7 +4416,7 @@ mod tests {
         let (p, q) = (fresh(), fresh());
         // SAFETY: committed pages of ours.
         unsafe { ((p + PAGE) as *mut u8).write_volatile(1) };
-        ask_first(vec![(p, p + 4 * PAGE)]).wait();
+        ask_first(vec![(p, p + 4 * PAGE)], Vec::new()).wait();
         assert!(journal().written.contains_key(&(p / PAGE + 1)), "the first asking did not note the page written");
         // SAFETY: committed pages of ours.
         unsafe { ((q + 2 * PAGE) as *mut u8).write_volatile(1) };
@@ -4373,7 +4424,7 @@ mod tests {
         assert!(journal().written.contains_key(&(q / PAGE + 2)), "the asking for more did not note the page written");
         ask_once_end();
         // An empty asking is waited for like any other.
-        ask_first(Vec::new()).wait();
+        ask_first(Vec::new(), Vec::new()).wait();
         ask_once_end();
         // SAFETY: our allocations.
         unsafe {

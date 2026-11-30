@@ -7024,7 +7024,8 @@ impl Host {
             batch.copy_spans(runs);
             let ranges: Vec<(usize, usize)> = batch.spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)).collect();
             SPLIT[8].fetch_add(ahead.so_far(), Ordering::Relaxed);
-            let first = crate::watch::ask_first(ranges);
+            let guarded = if crate::watch::guard_first() { guarded_refreshes(runs) } else { Vec::new() };
+            let first = crate::watch::ask_first(ranges, guarded);
             ahead.part(0);
             first
         });
