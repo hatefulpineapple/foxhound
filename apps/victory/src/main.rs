@@ -196,10 +196,11 @@ fn main() -> Result<()> {
     // Before anything uses Direct3D 12: the Agility SDK version it reads (agility.rs).
     #[cfg(windows)]
     agility::match_d3d12_core();
-    // Before anything else can take the address space it needs.
+    victory_core::logging::init("info");
+    // Before anything else can take the address space it needs (after the
+    // logging, so its lines are kept).
     #[cfg(windows)]
     victory_hle::modules::xmem::reserve_title_spare();
-    victory_core::logging::init("info");
     // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if victory_hle::modules::audio::capture::child() {
