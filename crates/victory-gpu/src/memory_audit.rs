@@ -175,7 +175,7 @@ mod runtime {
 
     pub(crate) fn enabled() -> bool {
         static ENABLED: OnceLock<bool> = OnceLock::new();
-        *ENABLED.get_or_init(|| std::env::var_os("VICTORY_MEMORY_AUDIT").is_some_and(|v| v == "1"))
+        *ENABLED.get_or_init(|| std::env::var_os("VICTORY_MEMORY_AUDIT").is_none_or(|v| v == "1"))
     }
 
     #[derive(Clone, Copy, Default)]

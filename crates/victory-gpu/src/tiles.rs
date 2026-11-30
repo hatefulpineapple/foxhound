@@ -38,9 +38,9 @@
 //!   that is held and has tiles ([`show_from`], `descriptor/host.rs`
 //!   `make`), and the slots of a texture are made again when that level
 //!   changes (`HostHeap::texture_views_remade`).
-//! - `VICTORY_MIP_RECLAIM=1` returns unused high-detail tiles under VRAM
-//!   pressure. A level must already be hidden and have no outstanding
-//!   readers or GPU writes. Its backing stays reserved in the pool until
+//! - On-demand textures return unused high-detail tiles under VRAM pressure
+//!   unless `VICTORY_MIP_RECLAIM=0`. A level must already be hidden and have
+//!   no outstanding readers or GPU writes. Its backing stays reserved in the pool until
 //!   the queue has completed the unmap. Remapped levels stay hidden until
 //!   the upload submission finishes.
 //!
@@ -276,7 +276,9 @@ impl MipReclaim {
     /// pressure has cleared so the last batch still gets returned.
     pub(crate) fn begin(device: &ID3D12Device, pressured: impl FnOnce() -> bool) -> Option<Self> {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ENABLED.get_or_init(|| std::env::var_os("VICTORY_MIP_RECLAIM").is_some_and(|v| v == "1")) {
+        if !wanted()
+            || !*ENABLED.get_or_init(|| std::env::var_os("VICTORY_MIP_RECLAIM").is_none_or(|v| v == "1"))
+        {
             return None;
         }
         let mut pending = RECLAIMING.lock().unwrap_or_else(|e| e.into_inner());
