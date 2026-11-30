@@ -36,7 +36,7 @@ pub(super) use settings::{FIRST_HALF, host_max_wave, host_rdna, reads_mask_as_da
 // The consumers are the Windows-only emit tests; on other hosts this is unused.
 #[allow(unused_imports)]
 pub(super) use settings::{TEST_F16_NEAREST, TEST_FILTER_3D, TEST_HOST_WAVE, TEST_RDNA};
-pub use settings::{host_settings, set_host_max_wave, set_host_rdna};
+pub use settings::{host_settings, set_host_max_wave, set_host_nvidia, set_host_rdna};
 
 mod analysis;
 use analysis::*;

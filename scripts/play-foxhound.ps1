@@ -25,7 +25,7 @@ param(
     # the title; 4k: the stock Series X output (3840x2160).
     [ValidateSet('1440', '1080to1440', '4k')][string]$Res = '1440',
     # DLSS Super Resolution in place of the title's upscaling; needs NVIDIA Streamline (README).
-    [ValidateSet('off', 'dlaa', 'quality', 'balanced', 'performance')][string]$Dlss = 'quality',
+    [ValidateSet('off', 'dlaa', 'quality', 'balanced', 'performance')][string]$Dlss = 'balanced',
     # DLSS Frame Generation (RTX 40 or later, hardware-accelerated GPU scheduling on); needs DLSS.
     [switch]$FrameGen,
     # Frames begin every 1/Fps s whatever the title asks (it asks 1/30); the frame time is the layer's limit.
@@ -52,6 +52,7 @@ $settings = @{
     VICTORY_QUEUE_HOST_TEXTURES = '0'
     # A frame's texture passes within 8 ms together; helpers woken at each submission's start (PR #13)
     VICTORY_TEXSPK_PASS_MS = '8'; VICTORY_PASSES_HOT = '1'
+    VICTORY_SUBMIT_SPLIT = '1'; VICTORY_ASK_FIRST = '1'; VICTORY_OFF_LINE = '1'
     # Write faults without the guards' lock (issue #8): title threads waited 13-17 ms a frame; 2-3 % faster
     VICTORY_FAULT_UNLOCKED = '1'
     # Stores into guarded memory done beside the guard; blocks written again and again left open for 50 ms

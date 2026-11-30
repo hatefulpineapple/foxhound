@@ -2058,6 +2058,81 @@ fn rdna_forms_give_what_the_spelled_out_ones_give() {
     }
 }
 
+/// On a card of another kind (NVIDIA), each of [`super::host_float`]'s forms
+/// gives, to the bit, what the ones spelled out for every host give (NaNs:
+/// any NaN). A form that does not is named, with the bit to leave out.
+#[test]
+fn host_forms_give_what_the_spelled_out_ones_give() {
+    if rdna_card() {
+        eprintln!("an RDNA card; skipped");
+        return;
+    }
+    use super::rdna::{LEGACY, MAX_MIN, MED3, ZERO_SIGN};
+    const ONE: u16 = 242;
+    const MINUS_ONE: u16 = 243;
+    let (a, b, c) = (vgpr(1), vgpr(2), vgpr(3));
+    let saturated = vop3_mod(0x110, 5, vgpr(1), vgpr(1), 0, 0, 0, 0, true);
+    let two = |x: [u32; 2], y: [u32; 2]| [x, y].concat();
+    let legacy = LEGACY | ZERO_SIGN;
+    let bodies: [(&str, Vec<u32>, u32); 13] = [
+        ("max", vop3(0x110, 0, a, b, 0).to_vec(), MAX_MIN),
+        ("min", vop3(0x10F, 0, a, b, 0).to_vec(), MAX_MIN),
+        ("max3", vop3(0x154, 0, a, b, c).to_vec(), MAX_MIN),
+        ("min3", vop3(0x151, 0, a, b, c).to_vec(), MAX_MIN),
+        ("med3 0 1", vop3(0x157, 0, a, 128, ONE).to_vec(), MED3),
+        ("med3 1 0", vop3(0x157, 0, ONE, a, 128).to_vec(), MED3),
+        ("med3 1 -1", vop3(0x157, 0, ONE, MINUS_ONE, a).to_vec(), MED3),
+        ("mul_legacy", vop3(0x107, 0, a, b, 0).to_vec(), legacy),
+        ("mul_legacy by itself", vop3(0x107, 0, a, a, 0).to_vec(), legacy),
+        ("mul_legacy by a constant", vop3(0x107, 0, a, MINUS_ONE, 0).to_vec(), legacy),
+        ("mul_legacy of a saturated", two(saturated, vop3(0x107, 0, vgpr(5), b, 0)), legacy),
+        ("mad_legacy", vop3(0x140, 0, a, b, c).to_vec(), legacy),
+        ("max of a mul_legacy", two(vop3(0x107, 5, a, b, 0), vop3(0x110, 0, vgpr(5), c, 0)), legacy | MAX_MIN),
+    ];
+    // With products that round to -0 or +0 from factors that are not 0, and
+    // a value below the normal range.
+    let numbers = [
+        0.0f32, -0.0, 1.0, -1.0, 0.3, -2.5e-7, 3e38, 1e-30, -1e-30, 1e-40,
+        f32::INFINITY, f32::NEG_INFINITY, f32::NAN,
+    ];
+    let mut cases = Vec::new();
+    for (i, x) in numbers.iter().enumerate() {
+        for (j, y) in numbers.iter().enumerate() {
+            let z = numbers[(3 * i + j) % numbers.len()];
+            cases.push([x.to_bits(), y.to_bits(), z.to_bits(), 0]);
+        }
+    }
+    let mut wrong = Vec::new();
+    for (name, body, bits) in bodies {
+        let mut got: Vec<Vec<u32>> = Vec::new();
+        let mut written = Vec::new();
+        for bits in [0, bits] {
+            lower::TEST_RDNA.set(Some(bits));
+            let shader = build_valu_cs(&body);
+            lower::TEST_RDNA.set(None);
+            written.push(shader.dxil.clone());
+            let mut all = Vec::new();
+            run_cases_on(&shader, &cases, &[("hardware", false)], |_, _, _, r| all.push(r));
+            got.push(all);
+        }
+        if got[0].is_empty() {
+            eprintln!("no hardware device; skipped");
+            return;
+        }
+        // (A form may be the spelled-out one, as `mul_legacy by a constant`.)
+        for (case, (&was, &is)) in cases.iter().zip(got[0].iter().zip(&got[1])) {
+            let (x, y) = (f32::from_bits(was), f32::from_bits(is));
+            if !(was == is || x.is_nan() && y.is_nan()) {
+                wrong.push(format!(
+                    "{name} (bits {bits}) of {:?}: {x} ({was:#x}), now {y} ({is:#x})",
+                    case.map(f32::from_bits)
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} cases differ:\n{}", wrong.len(), wrong.join("\n"));
+}
+
 /// MUBUF `op vdata, vaddr, s[srsrc:srsrc+3], 0 idxen`.
 const fn mubuf_idxen(op: u8, vdata: u8, vaddr: u8, srsrc: u8) -> [u32; 2] {
     [

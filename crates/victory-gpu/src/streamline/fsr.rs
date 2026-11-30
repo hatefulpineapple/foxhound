@@ -52,7 +52,12 @@ const CREATE_SWAPCHAIN_VERSION_DX12: u64 = 0x0003_000b;
 const DISPATCH_WAIT_FOR_PRESENTS_DX12: u64 = 0x0003_0007;
 /// The versions our structures are those of.
 const FRAMEGENERATION_VERSION: u32 = (4 << 22) | 2;
-const SWAPCHAIN_VERSION: u32 = 4 << 22;
+/// The swap chain's, newest first: SDK 2.4.0's (4.0.0), then SDK 2.3.0's
+/// (3.1.7). The swap chain refuses a version newer than its own with
+/// `ERROR_PARAMETER` before it makes anything, and SDK 2.3.0's takes 3.1.5 to
+/// 3.1.7; what we fill in is the same in all of them.
+const SWAPCHAIN_VERSIONS: [u32; 2] = [4 << 22, (3 << 22) | (1 << 12) | 7];
+const ERROR_PARAMETER: u32 = 6;
 
 // Frame generation context creation flags.
 const FG_DISPLAY_RESOLUTION_MV: u32 = 1 << 1;
@@ -416,7 +421,6 @@ pub(crate) fn swap_chain(
         return None;
     }
     let mut made: *mut c_void = std::ptr::null_mut();
-    let mut version = Version { header: Header::new(CREATE_SWAPCHAIN_VERSION_DX12), version: SWAPCHAIN_VERSION };
     let mut create = CreateSwapChainForHwnd {
         header: Header::new(CREATE_SWAPCHAIN_FOR_HWND_DX12),
         swap_chain: &mut made,
@@ -426,10 +430,18 @@ pub(crate) fn swap_chain(
         factory: factory.as_raw(),
         queue: queue.as_raw(),
     };
-    create.header.next = (&raw mut version).cast();
     let mut context: Box<Context> = Box::new(std::ptr::null_mut());
-    // SAFETY: filled descriptions that live through the call.
-    let code = unsafe { (ffx.create)(&mut *context, (&raw mut create).cast(), std::ptr::null()) };
+    let (mut code, mut api) = (ERROR_PARAMETER, 0);
+    for v in SWAPCHAIN_VERSIONS {
+        let mut version = Version { header: Header::new(CREATE_SWAPCHAIN_VERSION_DX12), version: v };
+        create.header.next = (&raw mut version).cast();
+        // SAFETY: filled descriptions that live through the call.
+        code = unsafe { (ffx.create)(&mut *context, (&raw mut create).cast(), std::ptr::null()) };
+        api = v;
+        if code != ERROR_PARAMETER {
+            break;
+        }
+    }
     if code != OK || made.is_null() {
         tracing::warn!(code, "FSR 3 frame generation: FidelityFX did not make the swap chain; made as before, frame generation off");
         return None;
@@ -453,6 +465,7 @@ pub(crate) fn swap_chain(
         width = desc.Width,
         height = desc.Height,
         format = desc.Format.0,
+        api = %format_args!("{}.{}.{}", api >> 22, (api >> 12) & 0x3ff, api & 0xfff),
         "FSR 3 frame generation: our swap chain is FidelityFX's frame interpolation swap chain"
     );
     Some(swap_chain)

@@ -49,6 +49,14 @@ fn main() -> Result<()> {
 }
 
 fn workspace_root() -> PathBuf {
+    // Cargo can reuse an xtask built in a sibling worktree. At run time it
+    // supplies the manifest directory of the checkout that invoked the alias.
+    if let Some(manifest) = std::env::var_os("CARGO_MANIFEST_DIR")
+        && let Some(root) = Path::new(&manifest).parent()
+        && root.join(".victory-root").is_file()
+    {
+        return root.to_owned();
+    }
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("xtask lives in the workspace")

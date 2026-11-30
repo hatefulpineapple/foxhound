@@ -157,6 +157,32 @@ What is known to be wrong:
 - Nothing past the first boat ride is tested by us. Frame-generation tools that work on the window from outside
   (Lossless Scaling) see uneven frame times and look unstable.
 
+New in v0.8.2:
+
+- **Heavy lighting runs much faster on NVIDIA cards.** Four kinds of the console's float instructions (max, min,
+  median of three, and its "0 times anything is 0" multiply) are now written as the card's own instructions where
+  they give the console's results to the bit (checked on the card, underflows and NaNs included). In replays of
+  a night city frame the title's GPU work took 8 to 10 ms less (the volumetric light pass 5.0 to 1.2 ms, the
+  tiled lighting 4.1 to 0.2 ms) when the card was near its memory limit, as 8 and 12 GB cards are.
+  `VICTORY_HOST_FLOAT=0` turns it off.
+- **Less GPU time for our own change checks:** the card compares changed memory in one pass per resource instead
+  of one per range (port of VIctory-NVIDIA 330d1c27).
+- **Water without dark blocks** on NVIDIA cards (the tiled water lighting lit every tile).
+- **Ground next to water** drawn from the right terrain pages (the terrain page table gets its host copy).
+- **GPU particle emitters** that were dropped now translate.
+- **CPU side:** the next submission is prepared while one is sent, the write watch is asked beside the first
+  steps, and the memory a submission refreshes is guarded in one go (PR #80, by Grein). On by default in the launcher.
+- **Launcher:** DLSS **Balanced** and a steady **30 fps** by default (60 can be chosen: more frames in light scenes, uneven in busy ones);
+  AMD FSR 3 frame generation also with FidelityFX SDK 2.3.0's DLLs (PR #77, by kc01-8); Sony pads over raw HID and
+  Windows kept awake while playing (PR #59); Windows 10 through a D3D12 runtime folder (PR #26); Wine/Proton keeps
+  pipelines between starts (PR #66); DLSS works when the NVIDIA app overrides its mode (issue #10).
+- **The ocean's height map** is read back for the title's CPU on both consoles' layouts (PR #71, DoubleGhosty's
+  code via kibagami-nc).
+- Shaders are translated once more on the first start of v0.8.2 (several minutes; once).
+
+Still open: black patches on some ground and building walls; 8 GB cards run short of memory (see issue #68);
+in dense places the frame rate still drops into the mid 20s on the test PC.
+
 Fixed since the first public build:
 
 - **Text cut off in the launcher and the F1 menu above 100 % display scaling** (issue #38): the windows are laid
@@ -293,7 +319,7 @@ Fixed since the first public build:
 its own compute shaders, which this layer cannot run fast enough yet. An estimate stands in for indirect light and
 for reflections on opaque surfaces and glass. Water reflects the sky only; it does not mirror boats or islands yet.
 
-**Is DLSS on?** With Streamline set up, DLSS Super Resolution (Quality) replaces the title's own upscaler by
+**Is DLSS on?** With Streamline set up, DLSS Super Resolution (Balanced by default) replaces the title's own upscaler by
 default; the launcher has the other modes (Balanced and Performance take load off the card: fewer slow seconds
 in cutscenes, see the table above). Frame Generation is off unless you turn it on. DLSS gets the title's own
 motion vectors and depth: the layer answers the title's FidelityFX upscaler call with DLSS.
@@ -432,7 +458,7 @@ development:
 
 | Option | What |
 |---|---|
-| *(none)* | Series X profile, 2560x1440, DLSS Quality (if Streamline is set up), all fixes on |
+| *(none)* | Series X profile, 2560x1440, DLSS Balanced (if Streamline is set up), all fixes on |
 | `-Dlss off` / `dlaa` / `balanced` / `performance` | the title's own upscaling, or another DLSS mode |
 | `-FrameGen` | DLSS Frame Generation (about +1.4 GB of VRAM) |
 | `-SeriesS` | the Series S profile: 1280x720 inside, faster, softer |
