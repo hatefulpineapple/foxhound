@@ -110,6 +110,18 @@ pub(crate) fn limited_host_ram() -> bool {
     })
 }
 
+/// PCs with under 24 GiB of RAM. Windows lets a card share at most half the
+/// RAM, and the L0 caches of ours — the pools of upload and shared buffers,
+/// the submission send spares, the buffers made ahead — add up past what is
+/// left over for the game there: a 16 GB PC reached the 8 GiB shared cap in
+/// ~95 s of world load and died on a host command list (`0x8007000E`). Every
+/// default sized by this keeps its switch, and an explicit switch decides as
+/// before. RAM that cannot be read is not small: nothing is scaled then.
+pub(crate) fn small_host_ram() -> bool {
+    static SMALL: OnceLock<bool> = OnceLock::new();
+    *SMALL.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys < 24 * GIB))
+}
+
 fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
     if was {
         physical < 5 * GIB || commit < 6 * GIB
@@ -148,6 +160,11 @@ pub(crate) fn refresh() {
 pub(crate) fn headroom() -> Option<u64> {
     let bytes = HEADROOM.load(Ordering::Relaxed);
     (bytes != u64::MAX).then_some(bytes)
+}
+
+/// The PC's memory free now, in bytes (0 if Windows does not say).
+pub(crate) fn physical_free() -> u64 {
+    memory_status().map_or(0, |s| s.ullAvailPhys)
 }
 
 pub(crate) fn pressured() -> bool {
