@@ -1541,6 +1541,156 @@ impl Drop for HostList {
 /// The most preludes [`PRELUDES`] keeps.
 const PRELUDES_KEPT: usize = 256;
 
+/// A list's prelude as decided at submission ([`HostList::prelude_work`]), to be recorded.
+struct PreludeWork {
+    allocator: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList,
+    aliasing: Vec<D3D12_RESOURCE_BARRIER>,
+    to_copy: Vec<D3D12_RESOURCE_BARRIER>,
+    syncs: Vec<(std::sync::Arc<crate::resource::HostTexture>, std::sync::Arc<crate::resource::Twin>, bool)>,
+    uploads: Vec<(crate::texture::PreludeUpload, bool)>,
+    barriers: Vec<D3D12_RESOURCE_BARRIER>,
+    /// The textures `barriers` names (they borrow), alive until it is recorded.
+    _keep: Vec<std::sync::Arc<crate::resource::HostTexture>>,
+}
+
+// SAFETY: D3D12 objects are free-threaded; the barriers borrow resources that `syncs`, `uploads`
+// and `_keep` hold, and the work is recorded by one thread.
+unsafe impl Send for PreludeWork {}
+
+impl PreludeWork {
+    /// Records the prelude into its list.
+    fn record(&self) -> windows::core::Result<()> {
+        let (allocator, list) = (&self.allocator, &self.list);
+        // SAFETY: the prelude is not executing (every submission is waited
+        // for); the textures are live (held by `self`).
+        unsafe {
+            allocator.Reset()?;
+            list.Reset(allocator, None)?;
+            if !self.aliasing.is_empty() {
+                list.ResourceBarrier(&self.aliasing);
+            }
+            if !self.to_copy.is_empty() {
+                list.ResourceBarrier(&self.to_copy);
+            }
+            for (depth, twin, colour) in &self.syncs {
+                record_twin_copy(list, &depth.texture, twin, *colour);
+            }
+            for (upload, _) in &self.uploads {
+                upload.record(list);
+            }
+            if !self.barriers.is_empty() {
+                list.ResourceBarrier(&self.barriers);
+            }
+            list.Close()
+        }
+    }
+
+    /// Records it on this thread: the list to execute.
+    fn record_here(self) -> ID3D12CommandList {
+        if let Err(e) = self.record() {
+            fail(format_args!("a host state prelude did not record ({e})"));
+        }
+        self.list.cast().unwrap_or_else(|e| fail(format_args!("a host state prelude is no command list ({e})")))
+    }
+}
+
+/// Whether a submission's preludes are recorded on a thread of their own while the submitting
+/// thread goes on (`VICTORY_PRELUDE_AWAY=1`, on by default; `0`: recorded where they are decided,
+/// as before; `ab`: on and off by turns every 20 seconds, said in the log, for a comparison inside
+/// one run). The textures' states still move at submission, in order; only the driver's work moves.
+///
+/// Why: each of the title's lists that changes a texture's state gets a prelude list, some 226 a
+/// frame in the world, and recording one (allocator and list reset, barriers, close) is ~16 us of
+/// the driver: 8 % of the submitting thread (3.6 ms a frame; RTX 4070, Ryzen 5 5600X, Series S,
+/// 2026-11-30). The lists wait for their preludes only when they are sent.
+fn prelude_away() -> bool {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    // 0 off, 1 on, 2 by turns.
+    let mode = *MODE.get_or_init(|| match std::env::var("VICTORY_PRELUDE_AWAY").ok().as_deref().map(str::trim) {
+        Some("0") => 0,
+        Some("ab") => {
+            tracing::info!("preludes recorded on a thread of their own by turns, 20 seconds each (VICTORY_PRELUDE_AWAY=ab)");
+            2
+        }
+        _ => 1,
+    });
+    if mode != 2 {
+        return mode == 1;
+    }
+    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+    let unix_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+    let on = (unix_ms / 20_000).is_multiple_of(2);
+    if STATE.swap(u8::from(on), Ordering::Relaxed) != u8::from(on) {
+        tracing::info!("prelude-away switch {unix_ms} {}", if on { "on" } else { "off" });
+    }
+    on
+}
+
+/// A prelude being recorded on the thread kept for it ([`record_away`]).
+struct Recording(std::sync::Arc<(Mutex<Option<Result<ID3D12CommandList, String>>>, std::sync::Condvar)>);
+
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Recording {}
+
+impl Recording {
+    /// The recorded list, once it is.
+    fn wait(self) -> ID3D12CommandList {
+        let (done, moved) = &*self.0;
+        let mut done = done.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            match done.take() {
+                Some(Ok(list)) => return list,
+                Some(Err(e)) => fail(format_args!("a host state prelude did not record ({e})")),
+                None => done = moved.wait(done).unwrap_or_else(|e| e.into_inner()),
+            }
+        }
+    }
+}
+
+/// Puts the recorded preludes in their places among `lists`.
+fn place_preludes(lists: &mut [Option<ID3D12CommandList>], preludes: Vec<(usize, Recording)>) {
+    for (at, recording) in preludes {
+        lists[at] = Some(recording.wait());
+    }
+}
+
+/// Records `work` on the thread kept for preludes ([`prelude_away`]); here if there is none.
+fn record_away(work: PreludeWork) -> Recording {
+    type Job = (PreludeWork, Recording);
+    static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Job>>>> = OnceLock::new();
+    let recording = Recording(std::sync::Arc::new((Mutex::new(None), std::sync::Condvar::new())));
+    let told = Recording(recording.0.clone());
+    let thread = THREAD.get_or_init(|| {
+        let (send, jobs) = std::sync::mpsc::channel::<Job>();
+        std::thread::Builder::new()
+            .name("victory-prelude".into())
+            .spawn(move || {
+                crate::cores::keep_helper_on_fast_cores("victory-prelude");
+                for (work, told) in jobs {
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        work.record().map_err(|e| e.to_string()).and_then(|()| work.list.cast::<ID3D12CommandList>().map_err(|e| e.to_string()))
+                    }))
+                    .unwrap_or_else(|_| Err("recording it panicked".into()));
+                    let (done, moved) = &*told.0;
+                    *done.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
+                    moved.notify_all();
+                }
+            })
+            .ok()
+            .map(|_| Mutex::new(send))
+    });
+    let unsent = match thread {
+        Some(send) => send.lock().unwrap_or_else(|e| e.into_inner()).send((work, told)).err().map(|e| e.0),
+        None => Some((work, told)),
+    };
+    if let Some((work, told)) = unsent {
+        let list = work.record_here();
+        *told.0.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(Ok(list));
+    }
+    recording
+}
+
 fn prelude_pool() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_PRELUDE_POOL").is_none_or(|v| v != "0"))
@@ -3448,6 +3598,8 @@ struct Handoff {
     number: u64,
     fence: u64,
     lists: Vec<Option<ID3D12CommandList>>,
+    /// Preludes being recorded, and their places in `lists` ([`prelude_away`]).
+    preludes: Vec<(usize, Recording)>,
     /// Where each run's lists begin in `lists`, and the runs at which
     /// another part begins.
     firsts: Vec<usize>,
@@ -6582,6 +6734,7 @@ impl Host {
             stage.next("sending: the slots steps on the card fill");
             slots.write();
         }
+        place_preludes(&mut h.lists, std::mem::take(&mut h.preludes));
         split.part(15);
         stage.next("sending: the lists");
         // When it runs on the card, for the timeline.
@@ -6879,7 +7032,8 @@ impl Host {
             batch.copy_spans(runs);
             let ranges: Vec<(usize, usize)> = batch.spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)).collect();
             SPLIT[8].fetch_add(ahead.so_far(), Ordering::Relaxed);
-            let first = crate::watch::ask_first(ranges);
+            let guarded = if crate::watch::guard_first() { guarded_refreshes(runs) } else { Vec::new() };
+            let first = crate::watch::ask_first(ranges, guarded);
             ahead.part(0);
             first
         });
@@ -7057,12 +7211,22 @@ impl Host {
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         }
         stage.next("submit: the lists' steps");
+        // Preludes recorded on their own thread (`prelude_away`), placed before the lists are
+        // sent; not if a list comes twice (its one prelude would be recorded twice at once).
+        let away = prelude_away()
+            && runs.iter().enumerate().all(|(i, a)| runs[..i].iter().all(|b| !std::ptr::eq(*a, *b)));
+        let mut preludes: Vec<(usize, Recording)> = Vec::new();
         for list in runs {
             list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
             // (None unless `VICTORY_PRELUDE_UPLOADS=1`.)
             let uploads = list.prelude_uploads(&mut batch);
-            if let Some(prelude) = list.prelude(&uploads) {
+            if away {
+                if let Some(work) = list.prelude_work(uploads) {
+                    preludes.push((lists.len(), record_away(work)));
+                    lists.push(None);
+                }
+            } else if let Some(prelude) = list.prelude(uploads) {
                 lists.push(Some(prelude));
             }
             lists.push(list.list.cast().ok());
@@ -7142,6 +7306,7 @@ impl Host {
                 number: this_submission,
                 fence: *submitted,
                 lists,
+                preludes,
                 firsts,
                 parts,
                 take,
@@ -7171,6 +7336,7 @@ impl Host {
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
         crate::descriptor::make_waiting();
+        place_preludes(&mut lists, preludes);
         split.part(15);
         let prepared = std::time::Instant::now();
         stage.next("submit: sending");
@@ -8292,7 +8458,13 @@ impl HostList {
     /// `crate::texture::prelude_uploads`) are copied into their host copies
     /// here, right before the list runs (Belobug/VIctory-Belobug-AMD
     /// 5d6bd84).
-    fn prelude(&self, uploads: &[(crate::texture::PreludeUpload, bool)]) -> Option<ID3D12CommandList> {
+    fn prelude(&self, uploads: Vec<(crate::texture::PreludeUpload, bool)>) -> Option<ID3D12CommandList> {
+        self.prelude_work(uploads).map(PreludeWork::record_here)
+    }
+
+    /// [`HostList::prelude`] without the recording: what goes in the list, and the list
+    /// ([`PreludeWork::record`]). The textures' states move here, in submission order.
+    fn prelude_work(&self, uploads: Vec<(crate::texture::PreludeUpload, bool)>) -> Option<PreludeWork> {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
@@ -8354,7 +8526,7 @@ impl HostList {
         // destination state, and from there to the state the list starts
         // with (back to its real state if the list does not use it).
         let mut aliasing = Vec::new();
-        for (upload, first_upload) in uploads {
+        for (upload, first_upload) in &uploads {
             let copy = &upload.copy;
             let key = std::sync::Arc::as_ptr(copy) as usize;
             // A texture cut from a block may lie where another did: what the
@@ -8385,11 +8557,15 @@ impl HostList {
             }
             copying.insert(key, COPY_DEST);
         }
+        // (The textures these barriers name, held until they are recorded: the barriers borrow.)
+        let mut keep = Vec::new();
         barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
             let real = copy.state.swap(*last, Ordering::Relaxed);
             let real = if copying.is_empty() { real } else { copying.get(key).copied().unwrap_or(real) };
-            (real != *first)
-                .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
+            (real != *first).then(|| {
+                keep.push(copy.clone());
+                transition(&copy.texture, host_state(real), host_state(*first))
+            })
         }));
         if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() {
             return None;
@@ -8402,33 +8578,16 @@ impl HostList {
         let Some((allocator, list)) = held.as_ref() else {
             fail(format_args!("no host list for a state prelude"));
         };
-        // SAFETY: the prelude is not executing (every submission is waited
-        // for); the textures are live.
-        let recorded = unsafe {
-            allocator.Reset().and_then(|()| {
-                list.Reset(allocator, None)?;
-                if !aliasing.is_empty() {
-                    list.ResourceBarrier(&aliasing);
-                }
-                if !to_copy.is_empty() {
-                    list.ResourceBarrier(&to_copy);
-                }
-                for (depth, twin, colour) in &syncs {
-                    record_twin_copy(list, &depth.texture, twin, *colour);
-                }
-                for (upload, _) in uploads {
-                    upload.record(list);
-                }
-                if !barriers.is_empty() {
-                    list.ResourceBarrier(&barriers);
-                }
-                list.Close()
-            })
-        };
-        if let Err(e) = recorded {
-            fail(format_args!("a host state prelude did not record ({e})"));
-        }
-        list.cast().ok()
+        Some(PreludeWork {
+            allocator: allocator.clone(),
+            list: list.clone(),
+            aliasing,
+            to_copy,
+            syncs,
+            uploads,
+            barriers,
+            _keep: keep,
+        })
     }
 
     /// Notes what the command about to be recorded does, as a marker
@@ -10893,8 +11052,8 @@ impl Meter {
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         let draws = (drawn - self.drawn) as f64 / frames;
         (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
-        // Of a frame, ms preparing submissions and ms waiting for the GPU.
-        let [cpu, gpu] = [0, 1].map(|i| {
+        // CPU time per frame, preparing submissions and synchronizing with the GPU.
+        let [cpu, submit_wait_ms] = [0, 1].map(|i| {
             SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
         });
         let [copy_ms, copy_mb, texture_ms, texture_mb] = [0, 1, 2, 3].map(|i| {
@@ -11241,11 +11400,11 @@ impl Meter {
             let [raw_srv, raw_uav] = crate::descriptor::host::raw_view_counts();
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
-                 {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \
-                 GPU; {back_ms:.1} copying back {back_mb:.1} MB), {draws:.0} draws/frame, \
+                 {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; \
+                 {submit_wait_ms:.1} ms in synchronous submits and GPU fence waits; {back_ms:.1} copying back {back_mb:.1} MB), {draws:.0} draws/frame, \
                  dropped {dropped:.0} without a host pipeline ({making} being made) and \
-                 {indirect:.0} indirect ({left_out:.0} of all these left out on purpose: \
-                 ray-tracing passes without the structure builder); heap buffers {picked:.1} passes {picked_ms:.1} ms;                  texture slots written so far: {placed} placed, {objects} of objects; \
+                 {indirect:.0} indirect ({left_out:.0} draws/dispatches on intentionally skipped pipelines); \
+                 heap buffers {picked:.1} passes {picked_ms:.1} ms;                  texture slots written so far: {placed} placed, {objects} of objects; \
                  textures picked by index: {picked_textures} uploaded so far ({picked_mb} MB), \
                  {picked_waiting} waiting, {picked_away} passed over unmapped; depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}; \
                  raw view clamp (past end, shortened, sub-dword, unaligned) since start: SRV {raw_srv:?}, UAV {raw_uav:?}",
@@ -11414,6 +11573,20 @@ impl Host {
         }
         // (`VICTORY_VRAM_BUDGET_MB`: no more than that is taken as the budget)
         let budget = vram_budget_cap().map_or(own.Budget, |cap| own.Budget.min(cap));
+        // Less what DLSS Frame Generation needs while it runs
+        // (`crate::streamline::vram_headroom`), never under three quarters.
+        let headroom = crate::streamline::vram_headroom();
+        let budget = budget.saturating_sub(headroom).max(budget / 4 * 3);
+        if headroom > 0 {
+            static TOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if TOLD.swap(headroom, Ordering::Relaxed) != headroom {
+                tracing::info!(
+                    headroom_mb = headroom >> 20,
+                    budget_mb = budget >> 20,
+                    "the card's memory: left out of the budget for DLSS Frame Generation (VICTORY_FRAMEGEN_RESERVE_MB)"
+                );
+            }
+        }
         Some([budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
     }
 

@@ -367,6 +367,34 @@ fn frames_to_generate(most: u32) -> u32 {
     (shown - 1).min(most.max(1))
 }
 
+/// The card's memory the layer leaves out of its budget while DLSS Frame
+/// Generation is loaded, in bytes: room for what DLSS and frame generation
+/// allocate while they run (`slEvaluateFeature`), which the texture queue's
+/// room test does not see coming. 256 MB and 256 MB more for each generated
+/// frame (2x 512 MB, 3x 768 MB, 4x 1,024 MB); `VICTORY_FRAMEGEN_RESERVE_MB`
+/// sets it (0: none, as before).
+///
+/// (2026-11-30, RTX 5070 12 GB, 1440p, DLSS Quality, 4x: the texture queue
+/// filled the card to its budget, 4,786 upscalings failed with "out of VRAM",
+/// 6 to 7 GB of the card's memory went to the PC's and every frame took
+/// 71.4 ms; DLSS Balanced and 3x on the same PC: no failure, 36 to 50 ms.)
+pub(crate) fn vram_headroom() -> u64 {
+    if !FG_READY.load(Acquire) {
+        return 0;
+    }
+    static SET: OnceLock<Option<u64>> = OnceLock::new();
+    let set = *SET.get_or_init(|| {
+        let mb = std::env::var("VICTORY_FRAMEGEN_RESERVE_MB").ok()?.trim().parse::<u64>().ok()?;
+        tracing::info!(mb, "the card's memory left for DLSS Frame Generation (VICTORY_FRAMEGEN_RESERVE_MB)");
+        Some(mb)
+    });
+    let mb = set.unwrap_or_else(|| {
+        let generated = FG_FRAMES_ASKED.load(Relaxed).max(frames_to_generate(u32::MAX)).max(1);
+        256 + 256 * u64::from(generated)
+    });
+    mb << 20
+}
+
 /// Sets `marker` for `frame` on the title's thread unless it is set for that
 /// frame already; whether it is set now (or was).
 fn mark_title(slot: usize, marker: u32, frame: u32) -> bool {

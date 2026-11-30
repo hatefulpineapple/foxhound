@@ -761,17 +761,117 @@ impl AskedFirst {
     }
 }
 
+/// The priority of the thread kept for [`ask_first`] (`VICTORY_ASK_PRIORITY=<n>`, -2 to 2; 2 by
+/// default, the highest; `ab`: 2 and as made by turns every 20 seconds, said in the log). Set at
+/// each asking, on that thread, when it changes.
+///
+/// Why: the submitting thread waits for that asking, and the thread was woken some 150 us after its
+/// job was sent: 2.6-3.0 ms a frame, beside 5.2 ms of asking (17.6 askings a frame; RTX 4070, Ryzen 5
+/// 5600X, Series S, 2026-11-30), with our other helpers and the title's threads on the cores. At the
+/// highest priority: 0.3 ms queued, the submitting thread's wait for it 5.9 -> 3.1 ms a frame, the frame
+/// median about 1.3 ms less (21 of 25 neighbouring 20 s windows, `ab`).
+fn ask_thread_priority() {
+    use std::cell::Cell;
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+    // (Not a submitting thread that makes the asking itself, when there is no thread for it.)
+    if std::thread::current().name() != Some("victory-ask") {
+        return;
+    }
+    static MODE: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+    // Some(n): that; None: by turns.
+    let mode = *MODE.get_or_init(|| match std::env::var("VICTORY_ASK_PRIORITY").ok().as_deref().map(str::trim) {
+        Some("ab") => {
+            tracing::info!("the asking thread at the highest priority by turns, 20 seconds each (VICTORY_ASK_PRIORITY=ab)");
+            None
+        }
+        Some(v) => Some(v.parse::<i32>().map_or(2, |p| p.clamp(-2, 2))),
+        None => Some(2),
+    });
+    thread_local! {
+        static SET: Cell<Option<i32>> = const { Cell::new(None) };
+    }
+    let want = match mode {
+        Some(p) => p,
+        None => {
+            let unix_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+            let on = (unix_ms / 20_000).is_multiple_of(2);
+            if SET.get().is_some_and(|p| (p == 2) != on) || SET.get().is_none() {
+                tracing::info!("ask-priority switch {unix_ms} {}", if on { "on" } else { "off" });
+            }
+            // Off: as the thread was made ([`crate::cores`]'s helper priority, else above normal).
+            if on { 2 } else { std::env::var("VICTORY_HELPER_PRIORITY").ok().and_then(|v| v.trim().parse::<i32>().ok()).map_or(1, |p| p.clamp(-2, 2)) }
+        }
+    };
+    if SET.get() != Some(want) {
+        // SAFETY: this thread's own priority.
+        unsafe { SetThreadPriority(GetCurrentThread(), want) };
+        SET.set(Some(want));
+    }
+}
+
+/// Whether the view memory a submission refreshes is guarded beside the asking that [`ask_first`]
+/// begins ([`guard_ahead`] on one of our helpers while the asking thread asks), and both beside the
+/// submitting thread's planning (`VICTORY_GUARD_FIRST=1`, on by default; `0`: guarded on the
+/// submitting thread after the asking is waited for, as before; `ab`: on and off by turns every 20
+/// seconds, said in the log). The submitting thread still calls [`guard_ahead`] where it did, and
+/// finds the ranges published.
+///
+/// Why: guarding them (the other views of each written block made read-only, a `VirtualProtect`
+/// each) was 11 % of the submitting thread, ~4.8 ms a frame (RTX 4070, Ryzen 5 5600X, Series S,
+/// 2026-11-30), all after the wait for the asking. Made after the asking on its thread, it only
+/// lengthened the wait (the planning beside it is shorter than the asking); beside the asking, the
+/// asking, its wait and the guarding went from 8.9 to 8.1 ms a frame, the submitting thread ~0.9 ms
+/// less (23 of 26 neighbouring 20 s windows, `ab`), the frame median ~0.5 ms (18 of 26). The kernel
+/// does part of both under one lock of the process's memory.
+///
+/// What changes: the guarding is made a little earlier in the submission, as the asking is with
+/// [`first`]. The asking is of write-watched memory and the guarding of view memory, so neither holds
+/// the other's pages. A block written after it is not published and is guarded by its own refresh,
+/// as [`guard_ahead`] leaves it now.
+pub(crate) fn guard_first() -> bool {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    // 0 off, 1 on, 2 by turns.
+    let mode = *MODE.get_or_init(|| match std::env::var("VICTORY_GUARD_FIRST").ok().as_deref().map(str::trim) {
+        Some("0") => 0,
+        Some("ab") => {
+            tracing::info!("view memory guarded on the asking thread by turns, 20 seconds each (VICTORY_GUARD_FIRST=ab)");
+            2
+        }
+        _ => 1,
+    });
+    if mode != 2 {
+        return mode == 1;
+    }
+    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+    let unix_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+    let on = (unix_ms / 20_000).is_multiple_of(2);
+    if STATE.swap(u8::from(on), std::sync::atomic::Ordering::Relaxed) != u8::from(on) {
+        tracing::info!("guard-first switch {unix_ms} {}", if on { "on" } else { "off" });
+    }
+    on
+}
+
 /// [`ask_once`] of `ranges`, begun on the thread kept for it ([`first`]);
-/// here and now if there is no such thread.
-pub(crate) fn ask_first(ranges: Vec<(usize, usize)>) -> AskedFirst {
+/// here and now if there is no such thread. Then [`guard_ahead`] of `guarded`
+/// there ([`guard_first`]; empty: none).
+pub(crate) fn ask_first(ranges: Vec<(usize, usize)>, guarded: Vec<(usize, usize)>) -> AskedFirst {
     type Job = Box<dyn FnOnce() + Send>;
     static THREAD: std::sync::OnceLock<Option<Mutex<std::sync::mpsc::Sender<Job>>>> = std::sync::OnceLock::new();
     let done = std::sync::Arc::new((Mutex::new(false), Condvar::new()));
     let told = done.clone();
     let job: Job = Box::new(move || {
+        ask_thread_priority();
         // (However it ends, the submission that waits goes on: where no
         // asking stands it makes its own.)
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ask_once(&ranges)));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if guarded.is_empty() {
+                ask_once(&ranges);
+            } else {
+                // Beside each other: the asking is of write-watched memory, the guarding of view memory
+                // (`guard_ahead` keeps only that), so neither waits for the other's pages.
+                crate::shadow::wide_run(vec![Box::new(move || ask_once(&ranges)), Box::new(move || guard_ahead(&guarded))]);
+            }
+        }));
         *told.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
         told.1.notify_all();
     });
@@ -1725,6 +1825,24 @@ pub(crate) fn opened_for_writing(at: usize) {
 
 /// An asking made blocks of `pages` clean and noted them in the journal.
 fn publish(pages: &[usize]) {
+    if peek() {
+        // By the bits, without the lock ([`peek`]). Whoever takes a block's
+        // clean (or held) note clears its clean bit, then `PUBLISHED`'s; a
+        // fault without the lock sets `OPENING`'s, then clears `PUBLISHED`'s.
+        // So the bit set here is looked at again after: taken back if the
+        // block is no more clean, or is being opened, or had bytes put beside.
+        let kept = |page: usize| CLEAN_BITS.any(page, page + 1) || HELD_BITS.any(page, page + 1);
+        for &page in pages {
+            if unsettled(page, page + 1) || !kept(page) {
+                continue;
+            }
+            PUBLISHED.set(page);
+            if BESIDE.any(page, page + 1) || unsettled(page, page + 1) || !kept(page) {
+                PUBLISHED.clear(page);
+            }
+        }
+        return;
+    }
     let g = guards();
     for &page in pages {
         if (g.clean.contains(page) || g.held.contains(page)) && !unsettled(page, page + 1) {
@@ -1900,7 +2018,7 @@ fn guards_timed() -> std::sync::MutexGuard<'static, Guards> {
 /// A set of blocks, a bit each: a fault, or a look at a range of thousands of
 /// blocks, is a few words of it and no walk through a tree of every guarded
 /// block there is.
-struct Blocks(BTreeMap<usize, Box<[u64; Blocks::WORDS]>>);
+struct Blocks(BTreeMap<usize, Box<[u64; Blocks::WORDS]>>, Option<&'static Bits>);
 
 impl Blocks {
     /// The words of 4 GiB.
@@ -1908,7 +2026,13 @@ impl Blocks {
     const IN_PIECE: usize = Blocks::WORDS * 64;
 
     const fn new() -> Blocks {
-        Blocks(BTreeMap::new())
+        Blocks(BTreeMap::new(), None)
+    }
+
+    /// A set whose every change is mirrored in `bits` too, which a thread may
+    /// read without the guards' lock ([`peek`]).
+    const fn mirrored(bits: &'static Bits) -> Blocks {
+        Blocks(BTreeMap::new(), Some(bits))
     }
 
     fn word(&self, word: usize) -> u64 {
@@ -1925,6 +2049,9 @@ impl Blocks {
         let word = &mut piece[block % Blocks::IN_PIECE / 64];
         let was = *word;
         *word |= 1 << (block % 64);
+        if let Some(bits) = self.1 {
+            bits.set(block);
+        }
         was != *word
     }
 
@@ -1936,6 +2063,10 @@ impl Blocks {
         let word = &mut piece[block % Blocks::IN_PIECE / 64];
         let was = *word;
         *word &= !(1 << (block % 64));
+        // (Before the caller clears `PUBLISHED`'s bit: see `publish`.)
+        if let Some(bits) = self.1 {
+            bits.clear(block);
+        }
         was != *word
     }
 
@@ -2162,11 +2293,57 @@ impl Guards {
     }
 }
 
+/// `Guards::clean`, `absent` and `held`, a bit each, for who looks without
+/// the lock ([`peek`]). Changed under the lock, with the sets.
+static CLEAN_BITS: Bits = Bits::new();
+static ABSENT_BITS: Bits = Bits::new();
+static HELD_BITS: Bits = Bits::new();
+
+/// Whether an asking looks at the guards' notes by their bits, without the
+/// lock, where it only reads them (`VICTORY_GUARD_PEEK=1`; off unless asked
+/// for): [`guard`]'s first look, and [`publish`].
+///
+/// Outdoors the refresh threads waited some 47-66 ms a frame of all their
+/// time for the guards' lock in `guard`, for 12-15 ms of work done under it
+/// (main street of the open world, RTX 4070, issue #8): the first look of an
+/// asking is a read, and so is `publish`.
+fn peek() -> bool {
+    #[cfg(test)]
+    if PEEK_IN_TEST.get() {
+        return true;
+    }
+    // 0: off; 1: on; 2 (`=ab`): on and off by turns, ten seconds each, each
+    // turn logged, to be compared in the same place.
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    let mode = *MODE.get_or_init(|| match std::env::var("VICTORY_GUARD_PEEK").as_deref() {
+        Ok("1") => 1,
+        Ok("ab") => 2,
+        _ => 0,
+    });
+    if mode < 2 {
+        return mode == 1;
+    }
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    static TURN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+    let turn = START.get_or_init(std::time::Instant::now).elapsed().as_secs() / 10;
+    let on = turn % 2 == 1;
+    if TURN.swap(turn, std::sync::atomic::Ordering::Relaxed) != turn {
+        tracing::info!(on, turn, "VICTORY_GUARD_PEEK=ab: the guards' notes looked at by their bits");
+    }
+    on
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`peek`], for this thread's askings.
+    static PEEK_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 static GUARDS: Mutex<Guards> = Mutex::new(Guards {
     protected: Blocks::new(),
-    clean: Blocks::new(),
-    absent: Blocks::new(),
-    held: Blocks::new(),
+    clean: Blocks::mirrored(&CLEAN_BITS),
+    absent: Blocks::mirrored(&ABSENT_BITS),
+    held: Blocks::mirrored(&HELD_BITS),
     foreign: BTreeSet::new(),
     kernel: Vec::new(),
     changing: Vec::new(),
@@ -2399,14 +2576,37 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
     let known = !*ASK.get_or_init(|| std::env::var_os("VICTORY_GUARD_ASK").is_some_and(|v| v == "1"))
-        && (PROTECTED.any(first, first + 1) || {
-            let g = guards_timed();
-            g.protected.contains(first) || g.absent.contains(first)
-        });
+        && (PROTECTED.any(first, first + 1)
+            || if peek() {
+                ABSENT_BITS.any(first, first + 1)
+            } else {
+                let g = guards_timed();
+                g.protected.contains(first) || g.absent.contains(first)
+            });
     if !known && !is_view(start, end) {
         return None;
     }
     install();
+    if peek() {
+        // [`guard_locked`]'s first look by the bits ([`peek`]). `unsettled`
+        // before the clean bits: a fault is settled by taking the block's
+        // clean bit, then clearing its `OPENING` one ([`settle`]), so who
+        // finds `OPENING`'s clear and reads the clean bit after finds that
+        // taken. And after, as under the lock.
+        if !unsettled(first, last) && CLEAN_BITS.all(first, last) && !BESIDE.any(first, last) && !unsettled(first, last) {
+            #[cfg(feature = "diagnostics")]
+            tally(3, 1);
+            return Some(Vec::new());
+        }
+        let mut unsure = Vec::new();
+        for word in first / 64..last.div_ceil(64) {
+            let bits = ABSENT_BITS.word(word) & !HELD_BITS.word(word) & in_word(word * 64, first, last);
+            unsure.extend(BitsOf(bits).map(|bit| word * 64 + bit));
+        }
+        let (g, written) = guard_unsure(first, last, unsure);
+        drop(g);
+        return Some(written);
+    }
     let g = guards_timed();
     let (g, written) = guard_locked(g, first, last);
     drop(g);
@@ -2436,6 +2636,13 @@ fn guard_locked(
         drop(g);
         unsure
     };
+    guard_unsure(first, last, unsure)
+}
+
+/// The rest of [`guard_locked`] after its first look, with the lock not held: `unsure`, the
+/// blocks of `[first, last)` noted absent and not held, are asked about, and the range guarded.
+/// The lock (taken anew) is handed back with the blocks written.
+fn guard_unsure(first: usize, last: usize, unsure: Vec<usize>) -> (std::sync::MutexGuard<'static, Guards>, Vec<usize>) {
     let mut came: Vec<(usize, bool)> = Vec::new();
     let mut uncommitted_until = first;
     for block in unsure {
@@ -4288,7 +4495,7 @@ mod tests {
         let (p, q) = (fresh(), fresh());
         // SAFETY: committed pages of ours.
         unsafe { ((p + PAGE) as *mut u8).write_volatile(1) };
-        ask_first(vec![(p, p + 4 * PAGE)]).wait();
+        ask_first(vec![(p, p + 4 * PAGE)], Vec::new()).wait();
         assert!(journal().written.contains_key(&(p / PAGE + 1)), "the first asking did not note the page written");
         // SAFETY: committed pages of ours.
         unsafe { ((q + 2 * PAGE) as *mut u8).write_volatile(1) };
@@ -4296,7 +4503,7 @@ mod tests {
         assert!(journal().written.contains_key(&(q / PAGE + 2)), "the asking for more did not note the page written");
         ask_once_end();
         // An empty asking is waited for like any other.
-        ask_first(Vec::new()).wait();
+        ask_first(Vec::new(), Vec::new()).wait();
         ask_once_end();
         // SAFETY: our allocations.
         unsafe {
@@ -5301,6 +5508,26 @@ mod tests {
     /// meets another test's change at an address used again now and then:
     /// 4 and 1 of 100 runs failed so, and with every fault under the lock
     /// 2 and 0.)
+    /// Askings that look at the guards' notes by their bits ([`super::peek`]) tell what those
+    /// that take the lock tell, with faults under the lock and without it.
+    #[test]
+    fn askings_that_peek_tell_the_same() {
+        PEEK_IN_TEST.set(true);
+        for unlocked in [false, true] {
+            UNLOCKED_IN_TEST.set(unlocked);
+            a_write_through_another_view_is_reported_at_the_guarded_one();
+            a_write_is_reported_at_every_checked_view();
+            a_write_opens_the_view_it_goes_through();
+            a_block_just_written_rests();
+            what_the_title_puts_in_beside_a_guard_is_told();
+            stores_and_copies_of_the_title_leave_the_guard();
+            bits_go_at_every_view();
+            a_page_of_many_views_is_guarded_one_view_at_a_time();
+        }
+        UNLOCKED_IN_TEST.set(false);
+        PEEK_IN_TEST.set(false);
+    }
+
     #[test]
     fn faults_that_take_no_lock_tell_the_same() {
         UNLOCKED_IN_TEST.set(true);
@@ -5590,6 +5817,22 @@ mod many_askers_tests {
         writes_to_views_are_not_lost::<3>(50, ALL);
     }
 
+    /// No write is lost when askings look at the guards' notes by their bits ([`super::peek`]):
+    /// on every thread, and on half of them while the others take the lock; with faults that take
+    /// no lock, resting blocks, three views and batched guards.
+    #[test]
+    fn no_write_is_lost_when_askings_peek() {
+        const ALL: u32 = u32::MAX;
+        const HALF: u32 = 0x5555_5555;
+        writes_to_views_are_not_lost_peeking::<1>(0, 0, ALL, false);
+        writes_to_views_are_not_lost_peeking::<3>(0, 0, HALF, false);
+        writes_to_views_are_not_lost_peeking::<1>(0, ALL, ALL, false);
+        writes_to_views_are_not_lost_peeking::<3>(0, HALF, ALL, false);
+        writes_to_views_are_not_lost_peeking::<3>(50, ALL, HALF, false);
+        writes_to_views_are_not_lost_peeking::<1>(0, ALL, ALL, true);
+        writes_to_views_are_not_lost_peeking::<3>(0, HALF, HALF, true);
+    }
+
     /// `unlocked`: a bit for each writing thread whose faults take no lock;
     /// the one that maps a view and writes it has the top bit.
     fn writes_to_views_are_not_lost<const VIEWS: usize>(rest: u64, unlocked: u32) {
@@ -5599,6 +5842,12 @@ mod many_askers_tests {
     /// [`writes_to_views_are_not_lost`], and with `batched` half the askings after a write are
     /// preceded by a batch of guards ([`super::guard_ahead`]) of the range asked about and another.
     fn writes_to_views_are_not_lost_with<const VIEWS: usize>(rest: u64, unlocked: u32, batched: bool) {
+        writes_to_views_are_not_lost_peeking::<VIEWS>(rest, unlocked, 0, batched);
+    }
+
+    /// [`writes_to_views_are_not_lost_with`], `peeking` a bit for each thread whose askings look
+    /// at the guards' notes by their bits ([`super::peek`]), as `unlocked` is.
+    fn writes_to_views_are_not_lost_peeking<const VIEWS: usize>(rest: u64, unlocked: u32, peeking: u32, batched: bool) {
         let rest = std::time::Duration::from_micros(rest);
         const PAGES: usize = 12;
         const THREADS: usize = 8;
@@ -5630,6 +5879,7 @@ mod many_askers_tests {
                 s.spawn(move || {
                     super::REST_IN_TEST.set(rest);
                     super::UNLOCKED_IN_TEST.set(unlocked >> 31 != 0);
+                    super::PEEK_IN_TEST.set(peeking >> 31 != 0);
                     let mut last = [0u64; VIEWS];
                     for round in 0..300usize {
                         let (page, asked) = (round * 5 % PAGES, round % VIEWS);
@@ -5661,6 +5911,7 @@ mod many_askers_tests {
                 s.spawn(move || {
                     super::REST_IN_TEST.set(rest);
                     super::UNLOCKED_IN_TEST.set(unlocked >> t & 1 != 0);
+                    super::PEEK_IN_TEST.set(peeking >> t & 1 != 0);
                     let mut last = [[0u64; PAGES]; VIEWS];
                     let mut seed = t as u64 * 7919 + 1;
                     let mut next = |n: usize| {
