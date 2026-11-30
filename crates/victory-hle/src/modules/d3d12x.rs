@@ -71,6 +71,22 @@ pub fn warm_shader(container: &[u8]) -> Result<bool, String> {
 pub fn use_shader_cache(dir: std::path::PathBuf) {
     #[cfg(windows)]
     {
+        // Shaders of an earlier translator are never read again: deleted
+        // before the cache is opened (a named cache folder and
+        // `VICTORY_KEEP_OLD_SHADERS=1` are left alone).
+        if std::env::var_os("VICTORY_CACHE_DIR").is_none()
+            && !std::env::var_os("VICTORY_KEEP_OLD_SHADERS").is_some_and(|v| v == "1")
+            && let Some(cache_dir) = dir.parent()
+        {
+            match victory_gpu::shader_cache::clear_stale(cache_dir) {
+                Ok(Some(freed)) => tracing::info!(
+                    mb = freed >> 20,
+                    "this update translates shaders differently: the old shader cache was deleted; shaders are made again"
+                ),
+                Ok(None) => {}
+                Err(e) => tracing::warn!(error = %e, "the old shader cache was not deleted"),
+            }
+        }
         victory_gpu::pipeline::use_pipeline_cache(dir.with_file_name("pipelines"));
         victory_gpu::shader_cache::use_shader_cache(dir);
     }

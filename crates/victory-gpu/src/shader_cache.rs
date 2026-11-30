@@ -39,6 +39,100 @@ pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
 }
 
+/// The file in the cache folder that names the translator its shaders were
+/// made with.
+const TRANSLATOR_MARK: &str = "translator.txt";
+
+/// What identifies the translator that made a cache's shaders: the BLAKE3
+/// of its sources (`build.rs`), as the entries are keyed by it.
+pub fn translator_id() -> String {
+    env!("VICTORY_TRANSLATOR").to_string()
+}
+
+/// At a start: a cache whose shaders were made by another translator (an
+/// update that changed how shaders are translated, or a cache from before
+/// this check) holds nothing this build reads, only disk space; its
+/// `shaders` and `pipelines` folders are deleted, and the mark names this
+/// build's translator. A cache from a build with the same translator is
+/// kept. The caller leaves a named cache folder (`VICTORY_CACHE_DIR`:
+/// benches and A/B runs share one between builds) and
+/// `VICTORY_KEEP_OLD_SHADERS=1` alone.
+pub fn clear_stale(cache_dir: &std::path::Path) -> std::io::Result<Option<u64>> {
+    clear_stale_in(cache_dir, &translator_id())
+}
+
+/// `Some(bytes freed)` when `cache` held shaders of another translator than
+/// `id` (or had no mark) and they were deleted; the mark then names `id`.
+fn clear_stale_in(cache: &std::path::Path, id: &str) -> std::io::Result<Option<u64>> {
+    let mark = cache.join(TRANSLATOR_MARK);
+    let old = std::fs::read_to_string(&mark).ok();
+    if old.as_deref().map(str::trim) == Some(id) {
+        return Ok(None);
+    }
+    let mut freed = 0u64;
+    let mut had = false;
+    for folder in ["shaders", "pipelines"] {
+        let dir = cache.join(folder);
+        if dir.is_dir() {
+            had = true;
+            freed += dir_bytes(&dir)?;
+            std::fs::remove_dir_all(&dir)?;
+        }
+    }
+    std::fs::create_dir_all(cache)?;
+    std::fs::write(&mark, id)?;
+    Ok(had.then_some(freed))
+}
+
+/// The bytes the files under `dir` hold.
+fn dir_bytes(dir: &std::path::Path) -> std::io::Result<u64> {
+    let mut total = 0u64;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() {
+            total += dir_bytes(&path)?;
+        } else {
+            total += entry.metadata()?.len();
+        }
+    }
+    Ok(total)
+}
+
+#[cfg(test)]
+mod stale_tests {
+    use super::{TRANSLATOR_MARK, clear_stale_in};
+
+    #[test]
+    fn shaders_of_another_translator_are_deleted_once() {
+        let cache = std::env::temp_dir().join(format!("victory-stale-shaders-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cache);
+        let put = |file: &str| {
+            let path = cache.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, [0u8; 4]).unwrap();
+        };
+        // A cache from before the mark: deleted, the translated title kept.
+        put("shaders/00/a.bin");
+        put("images/title.dll");
+        assert_eq!(clear_stale_in(&cache, "new 1").unwrap(), Some(4));
+        assert!(!cache.join("shaders").exists());
+        assert!(cache.join("images/title.dll").is_file());
+        // The same translator: what it made is kept.
+        put("shaders/00/b.bin");
+        assert_eq!(clear_stale_in(&cache, "new 1").unwrap(), None);
+        assert!(cache.join("shaders/00/b.bin").is_file());
+        // Another one: deleted again, and the mark names it.
+        assert_eq!(clear_stale_in(&cache, "newer 1").unwrap(), Some(4));
+        assert_eq!(std::fs::read_to_string(cache.join(TRANSLATOR_MARK)).unwrap(), "newer 1");
+        // No cache yet: nothing to delete, the mark is written.
+        let _ = std::fs::remove_dir_all(&cache);
+        assert_eq!(clear_stale_in(&cache, "new 1").unwrap(), None);
+        assert!(cache.join(TRANSLATOR_MARK).is_file());
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+}
+
 /// What identifies a translation beside its container: the translator
 /// (the BLAKE3 of its sources, `build.rs`), the settings it runs with, and
 /// what it was told of the host. Not our executable: a rebuild of anything
