@@ -562,7 +562,7 @@ pub(crate) unsafe fn piece(
     copy: *const crate::shadow::Shadow,
 ) -> u64 {
     // SAFETY: the caller's.
-    unsafe { piece_at(title, now, held, parts, take, notes, beside_on(), copy) }
+    unsafe { piece_at(title, now, held, parts, (take, beside_on()), notes, copy) }
 }
 
 /// [`piece`], and whether a view of ours is looked for.
@@ -574,11 +574,11 @@ unsafe fn piece_at(
     now: *const u8,
     held: *mut u8,
     parts: &[(usize, usize)],
-    take: bool,
+    flags: (bool, bool),
     notes: &mut Notes,
-    beside: bool,
     copy: *const crate::shadow::Shadow,
 ) -> u64 {
+    let (take, beside) = flags;
     let Some(end) = parts.last().map(|p| p.1) else {
         return 0;
     };

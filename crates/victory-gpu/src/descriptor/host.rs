@@ -2262,9 +2262,22 @@ fn dynamic_slots(count: u32, null: u32) -> u32 {
             .unwrap_or(DYNAMIC << 2)
     });
     if null < PORTABLE_VIEWS {
-        return DYNAMIC;
+        return capped_dynamic(null);
     }
     null.saturating_sub(count).min(most).max(DYNAMIC)
+}
+
+/// [`dynamic_slots`] on a host heap capped at [`PORTABLE_VIEWS`] (NVIDIA): 393,216
+/// (`VICTORY_DYNAMIC_SLOTS` in its place, at least [`DYNAMIC`], at most half the heap),
+/// leaving the title 606,783 slots. [`DYNAMIC`] ran out in play on the RTX 4070 SUPER
+/// ("no free dynamic descriptor slots", sessions of 2026-11-30, minutes before missing and
+/// black ground patches were seen); VIctory-NVIDIA d7c2d8a7 (trustno1-coder) measured up to
+/// 1,900 draws dropped in five seconds with 262,144 and none with 393,216 on a recorded walk,
+/// no title slot past 475,711 asked for.
+fn capped_dynamic(null: u32) -> u32 {
+    static ASKED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| std::env::var("VICTORY_DYNAMIC_SLOTS").ok().and_then(|v| v.trim().parse().ok()));
+    (asked.unwrap_or(DYNAMIC + (DYNAMIC >> 1)).clamp(DYNAMIC, (null / 2).max(DYNAMIC)) & !1).min(null)
 }
 
 fn constant_host_and_holds() -> Option<(&'static crate::host::Host, bool)> {
@@ -2608,8 +2621,11 @@ impl HostHeap {
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
             }
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(n, "no free dynamic descriptor slots: a table is not made"));
+            static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let times = REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if times.is_power_of_two() {
+                tracing::warn!(n, times, dynamic = end, "no free dynamic descriptor slots: a table is not made");
+            }
             #[cfg(feature = "diagnostics")]
             {
                 use crate::copystat::{C, add};
@@ -3851,27 +3867,6 @@ impl HostHeap {
         self.id
     }
 
-    /// Gives back `n` dynamic slots from `first` (an index [`dynamic`]
-    /// returned), only if `id` matches this host heap.
-    ///
-    /// [`dynamic`]: HostHeap::dynamic
-    pub(crate) fn release(&self, id: u64, first: u32, n: u32) {
-        if id != self.id {
-            return;
-        }
-        let Some(at) = first.checked_sub(self.count) else {
-            return;
-        };
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let end = (at + n).min(self.dynamic) as usize;
-        if let Some(slots) = guard.1.get_mut(at as usize..end) {
-            let given = slots.iter().filter(|taken| **taken).count() as u32;
-            self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
-            self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
-            slots.fill(false);
-        }
-    }
-
     /// Gives back several dynamic slot ranges under a single lock acquisition.
     pub(crate) fn release_many(&self, id: u64, ranges: &[(u32, u32)]) {
         if id != self.id || ranges.is_empty() {
@@ -3892,14 +3887,6 @@ impl HostHeap {
         if total_given > 0 {
             self.free.fetch_add(total_given, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
-
-    /// Makes slot `index` (a dynamic one) from `view`; a null view if the
-    /// host cannot.
-    pub(crate) fn make_at(&self, index: u32, view: &View) {
-        if let Some(old) = self.make_at_inner(index, view) {
-            crate::host::retire_resource(old);
         }
     }
 
@@ -4289,20 +4276,13 @@ impl HostHeap {
         }
     }
 
-    /// Makes slot `index` (a dynamic one) a constant buffer view of host
-    /// memory, `size` bytes at `gpu` of `buffer`, which the slot holds.
-    ///
-    /// The list holds it too, until it is reset; the slot shows it until it
-    /// is made again, and a shader that picks the slot by an index it
-    /// computes from wrong data reads it through there. The list's scratch
-    /// chunks go back to the pool and are freed past its limit: session n02
-    /// lost the device to a page fault in the memory of three freed ones.
-    /// `VICTORY_SLOT_HOLDS=0`: only the list holds it, as before.
+    /// A constant-buffer view of `size` bytes at `gpu` (inside `buffer`) in
+    /// slot `index`; a replaced resource is retired.
     pub(crate) fn constant_at(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32) {
         let Some((host, holds)) = constant_host_and_holds() else { return };
         // SAFETY: a live buffer that holds the range.
         let buffer_gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        if let Some(old) = self.write_constant_slot(host, buffer, buffer_gpu, holds.then_some(buffer), index, gpu, size) {
+        if let Some(old) = self.write_constant_slot(host, buffer, buffer_gpu, holds.then_some(buffer), (index, gpu, size)) {
             crate::host::retire_resource(old);
         }
     }
@@ -4320,7 +4300,7 @@ impl HostHeap {
         let Some((host, holds)) = constant_host_and_holds() else { return };
         // SAFETY: a live buffer that holds the range.
         let buffer_gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        if let Some(old) = self.write_constant_slot(host, buffer, buffer_gpu, holds.then_some(buffer), index, gpu, size) {
+        if let Some(old) = self.write_constant_slot(host, buffer, buffer_gpu, holds.then_some(buffer), (index, gpu, size)) {
             batch.retired.push(old);
         }
     }
@@ -4338,7 +4318,7 @@ impl HostHeap {
         let keep = holds.then_some(buffer);
         let mut retired = Vec::new();
         for &(index, gpu, size) in slots {
-            if let Some(old) = self.write_constant_slot(host, buffer, buffer_gpu, keep, index, gpu, size) {
+            if let Some(old) = self.write_constant_slot(host, buffer, buffer_gpu, keep, (index, gpu, size)) {
                 retired.push(old);
             }
         }
@@ -4351,10 +4331,9 @@ impl HostHeap {
         buffer: &ID3D12Resource,
         buffer_gpu: u64,
         keep: Option<&ID3D12Resource>,
-        index: u32,
-        gpu: u64,
-        size: u32,
+        slot: (u32, u64, u32),
     ) -> Option<ID3D12Resource> {
+        let (index, gpu, size) = slot;
         let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
             BufferLocation: gpu,
             SizeInBytes: constant_bytes(size),
@@ -6584,7 +6563,7 @@ mod tests {
             assert!(alive(), "a view of {size} bytes");
         }
         // SAFETY: a live upload buffer.
-        heap.constant_at(1, &buffer, unsafe { buffer.GetGPUVirtualAddress() }, 969_472);
+        heap.constant_at_into(1, &buffer, unsafe { buffer.GetGPUVirtualAddress() }, 969_472, &mut TableBatch::default());
         assert!(alive(), "a view of the list's own memory");
         assert_eq!(constant_bytes(480), 512);
         assert_eq!(constant_bytes(64 << 10), 64 << 10);
@@ -7680,7 +7659,7 @@ mod tests {
         assert_eq!((a, b), (4, 4 + heap.dynamic - 100));
         // 40 left at the end: 50 do not fit until something is given back.
         assert_eq!(heap.dynamic(50), None);
-        heap.release(heap.id(), a, 50);
+        heap.release_many(heap.id(), &[(a, 50)]);
         assert_eq!(heap.dynamic(50), Some(4));
         assert_eq!(heap.dynamic(40), Some(4 + heap.dynamic - 40));
     }
@@ -7693,13 +7672,13 @@ mod tests {
         assert_ne!(a.id(), b.id());
         let first = a.dynamic(2).unwrap();
         let after_alloc = a.free.load(std::sync::atomic::Ordering::Relaxed);
-        a.release(b.id(), first, 2);
+        a.release_many(b.id(), &[(first, 2)]);
         assert_eq!(
             a.free.load(std::sync::atomic::Ordering::Relaxed),
             after_alloc,
             "releasing with another heap's identity must not free slots"
         );
-        a.release(a.id(), first, 2);
+        a.release_many(a.id(), &[(first, 2)]);
         assert_eq!(a.free.load(std::sync::atomic::Ordering::Relaxed), after_alloc + 2);
     }
 
@@ -7716,17 +7695,17 @@ mod tests {
         assert_eq!((first, left, right, rest), (4, 5, 7, 9));
 
         // Reallocating the left half puts the cursor back in the middle.
-        heap.release(heap.id(), left, 2);
+        heap.release_many(heap.id(), &[(left, 2)]);
         assert_eq!(heap.dynamic(2), Some(left));
-        heap.release(heap.id(), left, 2);
-        heap.release(heap.id(), right, 2);
+        heap.release_many(heap.id(), &[(left, 2)]);
+        heap.release_many(heap.id(), &[(right, 2)]);
         assert_eq!(heap.dynamic(4), Some(left));
         assert_eq!(heap.dynamic(1), None);
 
         // A free slot at each physical end does not form a two-slot range.
-        heap.release(heap.id(), first, 1);
+        heap.release_many(heap.id(), &[(first, 1)]);
         let last = first + heap.dynamic - 1;
-        heap.release(heap.id(), last, 1);
+        heap.release_many(heap.id(), &[(last, 1)]);
         assert_eq!(heap.dynamic(2), None);
     }
 
@@ -7762,17 +7741,17 @@ mod tests {
         let s0 = heap.dynamic(4).unwrap();
         // R16G16B16A16_UINT (12): 8 bytes + VIEW_INTEGER
         let u16x4 = placed_typed(true, 12, 64);
-        heap.make_at(s0, &u16x4);
+        heap.make_at_into(s0, &u16x4, &mut TableBatch::default());
         assert_eq!(read_stride(s0), 8 | VIEW_INTEGER);
 
         // R16_SINT (59): 2 bytes + VIEW_INTEGER | VIEW_SIGNED
         let s16 = placed_typed(false, 59, 64);
-        heap.make_at(s0 + 1, &s16);
+        heap.make_at_into(s0 + 1, &s16, &mut TableBatch::default());
         assert_eq!(read_stride(s0 + 1), 2 | VIEW_INTEGER | VIEW_SIGNED);
 
         // R16G16B16A16_FLOAT (10): 8 bytes, no integer bits
         let f16x4 = placed_typed(true, 10, 64);
-        heap.make_at(s0 + 2, &f16x4);
+        heap.make_at_into(s0 + 2, &f16x4, &mut TableBatch::default());
         assert_eq!(read_stride(s0 + 2), 8);
 
         // Clearing / nulling / raw views overwrite stale bits cleanly.
@@ -7886,15 +7865,6 @@ thread_local! {
     static LIST_VIEWS: std::cell::RefCell<Option<ListViews>> = const { std::cell::RefCell::new(None) };
 }
 
-/// The view the record `words` names, as this thread made it for `recording`.
-pub(crate) fn listed_view(recording: u64, words: [u32; 3]) -> Option<View> {
-    LIST_VIEWS.with(|views| {
-        let views = views.borrow();
-        let views = views.as_ref().filter(|v| v.recording == recording)?;
-        views.made.get(&words).map(|m| m.view.clone())
-    })
-}
-
 /// Notes what is known of the record `words` in `recording`.
 pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
     LIST_VIEWS.with(|views| {
@@ -7977,7 +7947,7 @@ mod zero_alloc_tests {
         assert!(heap.kept_in(s0).is_none());
         assert!(matches!(crate::host::references(&buf_b), 1 | 2));
 
-        heap.release(heap.id(), s0, 1);
+        heap.release_many(heap.id(), &[(s0, 1)]);
     }
 
     #[test]
@@ -8042,7 +8012,7 @@ mod zero_alloc_tests {
         assert!(heap.kept_in(s0).is_none());
         assert!(heap.kept_in(s0 + 1).is_none());
 
-        heap.release(heap.id(), s0, 4);
+        heap.release_many(heap.id(), &[(s0, 4)]);
     }
 }
 

@@ -83,6 +83,8 @@
 
 
 mod translate;
+mod water_light_writers;
+mod water_tile_append;
 use translate::*;
 pub use translate::{emit, translate};
 mod config;

@@ -45,7 +45,9 @@ fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
     crc
 }
 
-pub(super) fn crc32(data: &[u8]) -> u32 {
+/// The plain CRC-32 of `data` (only the tests use it, against the standard check value).
+#[cfg(test)]
+fn crc32(data: &[u8]) -> u32 {
     !crc32_update(0xFFFF_FFFF, data)
 }
 
@@ -331,6 +333,13 @@ pub(super) mod devices {
                     break;
                 }
                 let Some(path) = path_of(set, &iface) else { continue };
+                // Sony's vendor id is in the device path (USB `vid_054c`,
+                // Bluetooth `vid&0002054c`): every other HID device (keyboards,
+                // mice, headsets) is passed over without being opened, which
+                // this once-a-second look would otherwise do to each of them.
+                if !path.to_ascii_lowercase().contains("054c") {
+                    continue;
+                }
                 if self.pads.iter().any(|p| p.path == path) {
                     continue;
                 }

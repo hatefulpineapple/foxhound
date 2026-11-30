@@ -26,8 +26,36 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
 /// Bytes of a block; pieces of more than half of one are not pooled (with
-/// blocks made ahead, [`ahead`]: of more than one).
+/// blocks made ahead, [`ahead`]: of more than one). Texture blocks in the
+/// card's memory take [`texture_block`] instead.
 const BLOCK: u64 = 64 << 20;
+
+/// Bytes of a texture block in the card's memory: `VICTORY_TEXTURE_BLOCK_MB`
+/// (a power of two from 8 to 256; 64, [`BLOCK`], unless given).
+///
+/// A block goes back to the card only when no texture is left in it. In 20
+/// minutes of play (2026-11-28, RTX 4070 SUPER, budget 11,013 MB) 1.1 to 1.9
+/// GB lay free inside texture blocks while the card stood past its budget and
+/// 24,000 textures were made in the PC's memory: smaller blocks empty sooner
+/// (an experiment; pieces over half a block are allocations of their own).
+fn texture_block() -> u64 {
+    static SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SIZE.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_BLOCK_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|mb| mb.is_power_of_two() && (8..=256).contains(mb))
+            .map_or(BLOCK, |mb| mb << 20)
+    })
+}
+
+/// Whether a piece is cut from the fullest block it fits in, not the first
+/// (`VICTORY_POOL_PACK=1`; off unless asked for): the emptiest blocks are
+/// left to drain, so that they go back whole ([`texture_block`]'s reason).
+fn pack() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_PACK").is_some_and(|v| v == "1"))
+}
 /// Bytes of a PC-memory texture block; smaller so commit pressure does not
 /// block pooling or force individual committed allocations.
 const PC_BLOCK: u64 = 16 << 20;
@@ -140,12 +168,13 @@ impl Ripe {
 /// Pieces cut from blocks that were not ripe, for want of a ripe one.
 static UNRIPE: AtomicU64 = AtomicU64::new(0);
 
-/// The free ranges of a block: start and length, never two that touch.
-struct Ranges(BTreeMap<u64, u64>);
+/// The free ranges of a block: start and length, never two that touch; and
+/// their bytes.
+struct Ranges(BTreeMap<u64, u64>, u64);
 
 impl Ranges {
     fn new(size: u64) -> Ranges {
-        Ranges(BTreeMap::from([(0, size)]))
+        Ranges(BTreeMap::from([(0, size)]), size)
     }
 
     /// The tightest place for `len` bytes at a multiple of `align`: the free
@@ -155,8 +184,9 @@ impl Ranges {
     /// small holes stayed: the holes never joined into a whole block for
     /// [`Pool::reclaim`] to give back, and 1.1 to 1.9 GB stood free in blocks
     /// while new textures went to the PC's memory (2026-11-28, RTX 4070 SUPER).
-    fn take(&mut self, len: u64, align: u64) -> Option<u64> {
-        let mut best: Option<(u64, u64, u64)> = None;
+    /// The free range's start and length, and the place.
+    fn place(&self, len: u64, align: u64) -> Option<(u64, u64, u64)> {
+        let mut best: Option<(u64, u64, u64, u64)> = None;
         for (&start, &size) in self.0.iter() {
             let at = start.next_multiple_of(align);
             if at + len > start + size {
@@ -164,16 +194,21 @@ impl Ranges {
             }
             let leftover = start + size - at - len;
             if leftover == 0 {
-                best = Some((0, start, at));
-                break;
+                return Some((start, size, at));
             }
             // Ascending starts: a strict less keeps the lowest on a tie.
-            if best.is_none_or(|(left, _, _)| leftover < left) {
-                best = Some((leftover, start, at));
+            if best.is_none_or(|(left, ..)| leftover < left) {
+                best = Some((leftover, start, size, at));
             }
         }
-        let (_, start, at) = best?;
-        let size = self.0.remove(&start)?;
+        best.map(|(_, start, size, at)| (start, size, at))
+    }
+
+    /// Takes the tightest place for `len` bytes at a multiple of `align`.
+    fn take(&mut self, len: u64, align: u64) -> Option<u64> {
+        let (start, size, at) = self.place(len, align)?;
+        self.1 -= len;
+        self.0.remove(&start);
         if at > start {
             self.0.insert(start, at - start);
         }
@@ -184,6 +219,7 @@ impl Ranges {
     }
 
     fn give(&mut self, mut start: u64, mut len: u64) {
+        self.1 += len;
         if let Some((&before, &size)) = self.0.range(..start).next_back()
             && before + size == start
         {
@@ -198,6 +234,11 @@ impl Ranges {
 
     fn whole(&self, size: u64) -> bool {
         self.0.get(&0) == Some(&size)
+    }
+
+    /// The longest free range.
+    fn longest(&self) -> u64 {
+        self.0.values().copied().max().unwrap_or(0)
     }
 }
 
@@ -238,8 +279,13 @@ struct Pool<B> {
 }
 
 impl<B: Clone> Pool<B> {
+    /// `block_size` 0: [`texture_block`].
     const fn new(most: usize, block_size: u64) -> Pool<B> {
         Pool { blocks: Vec::new(), resting: VecDeque::new(), resting_bytes: 0, spare: 0, most, block_size, retry_growth_at: 0 }
+    }
+
+    fn size(&self) -> u64 {
+        if self.block_size == 0 { texture_block() } else { self.block_size }
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
@@ -260,19 +306,30 @@ impl<B: Clone> Pool<B> {
     ) -> Option<(Piece, B, bool)> {
         // With blocks made ahead, what would be an allocation of its own (and
         // new when the card first reads it) lies in one of those too.
-        let block_size = self.block_size;
+        let block_size = self.size();
         if len == 0 || len > if ripe.ahead > 0 { block_size } else { block_size / 2 } {
             return None;
         }
         self.rested(now);
         let mut found = None;
-        for (i, block) in self.blocks.iter_mut().enumerate() {
-            if let Some(block) = block
-                && ripe.is(block)
-                && let Some(start) = block.free.take(len, align)
-            {
-                found = Some((i, start));
-                break;
+        if pack() {
+            // The ripe block with the fewest free bytes that has a place.
+            let fullest = self
+                .blocks
+                .iter()
+                .enumerate()
+                .filter_map(|(i, b)| b.as_ref().filter(|b| ripe.is(b) && b.free.place(len, align).is_some()).map(|b| (b.free.1, i)))
+                .min();
+            found = fullest.and_then(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
+        } else {
+            for (i, block) in self.blocks.iter_mut().enumerate() {
+                if let Some(block) = block
+                    && ripe.is(block)
+                    && let Some(start) = block.free.take(len, align)
+                {
+                    found = Some((i, start));
+                    break;
+                }
             }
         }
         if found.is_none() && ripe.ahead > 0 {
@@ -331,7 +388,7 @@ impl<B: Clone> Pool<B> {
                 self.blocks.len() - 1
             }
         };
-        self.blocks[i] = Some(Block { memory, free: Ranges::new(self.block_size), used_to: 0, made, since: crate::host::now_ms() });
+        self.blocks[i] = Some(Block { memory, free: Ranges::new(self.size()), used_to: 0, made, since: crate::host::now_ms() });
         i
     }
 
@@ -347,7 +404,7 @@ impl<B: Clone> Pool<B> {
     }
 
     fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) {
-        let block_size = self.block_size;
+        let block_size = self.size();
         let mut any = false;
         while let Some(&(ready, piece)) = self.resting.front()
             && ready <= now
@@ -386,7 +443,7 @@ struct Upload(ID3D12Resource, *mut u8);
 // SAFETY: the mapping is written by the owners of its pieces, each its own.
 unsafe impl Send for Upload {}
 
-static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT, BLOCK));
+static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT, 0));
 static PC_TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(STAGING_KEPT, PC_BLOCK));
 static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT, BLOCK));
 
@@ -404,15 +461,46 @@ static HELD: AtomicU64 = AtomicU64::new(0);
 /// while the holes they left could not be taken yet.
 pub(crate) fn texture_room() -> u64 {
     let pool = lock(&TEXTURES);
-    (pool.blocks() as u64 * BLOCK)
+    (pool.blocks() as u64 * texture_block())
         .saturating_sub(HELD.load(Ordering::Relaxed))
         .saturating_sub(pool.resting_bytes)
+}
+
+/// For the frame-rate line: the texture blocks in the card's memory and what
+/// lies free in them ([`texture_block`], [`pack`]).
+pub(crate) fn log() {
+    let (blocks, empty, resting, free, longest, thin) = {
+        let pool = lock(&TEXTURES);
+        let size = pool.size();
+        let live: Vec<&Block<ID3D12Heap>> = pool.blocks.iter().flatten().collect();
+        let empty = live.iter().filter(|b| b.free.whole(size)).count();
+        let free: u64 = live.iter().map(|b| b.free.1).sum();
+        let longest = live.iter().map(|b| b.free.longest()).sum::<u64>() / live.len().max(1) as u64;
+        // Blocks under a quarter used and not empty: what keeps a block from
+        // going back.
+        let thin = live.iter().filter(|b| !b.free.whole(size) && b.free.1 > size / 4 * 3).count();
+        (live.len(), empty, pool.resting.iter().map(|(_, p)| p.len).sum::<u64>(), free, longest, thin)
+    };
+    tracing::info!(
+        "texture blocks: {blocks} of {} MB ({}), {} MB held by textures, {} MB free in them and {} MB resting before reuse; {empty} blocks \
+         empty, {thin} under a quarter used; longest free range {} KB a block on average; since the start {} textures put in free \
+         space of card blocks for want of room, {} found none (VICTORY_PC_HOLES={})",
+        texture_block() >> 20,
+        if pack() { "pieces from the fullest block, VICTORY_POOL_PACK=1" } else { "pieces from the first block with room" },
+        HELD.load(Ordering::Relaxed) >> 20,
+        free >> 20,
+        resting >> 20,
+        longest >> 10,
+        HOLES_USED[0].load(Ordering::Relaxed),
+        HOLES_USED[1].load(Ordering::Relaxed),
+        u8::from(holes_first()),
+    );
 }
 
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 2] {
-    [lock(&TEXTURES).blocks() as u64 * (BLOCK >> 20), lock(&STAGING).blocks() as u64 * (BLOCK >> 20)]
+    [lock(&TEXTURES).blocks() as u64 * (texture_block() >> 20), lock(&STAGING).blocks() as u64 * (BLOCK >> 20)]
 }
 
 /// Part of a block of mapped upload memory, back in the pool when dropped.
@@ -673,9 +761,19 @@ pub(crate) fn begun_before(texture: &ID3D12Resource) -> Option<u64> {
     unseen.get(&raw).copied().filter(|&begun| begun > finished)
 }
 
+/// The private data of a texture cut from a block ([`give_back_with`]).
+const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
+
+/// Whether `texture` was cut from a block (a placed resource), not an
+/// allocation of its own: only those may get an aliasing barrier.
+pub(crate) fn pooled(texture: &ID3D12Resource) -> bool {
+    let mut size = 0u32;
+    // SAFETY: a size query of private data, nothing written but `size`.
+    unsafe { texture.GetPrivateData(&KEY, &mut size, None) }.is_ok()
+}
+
 /// Makes `texture` give `piece` back when the last reference to it goes.
 fn give_back_with(texture: &ID3D12Resource, piece: Piece, pc: bool) {
-    const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
     let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece, pc }));
     // SAFETY: a COM object of ours with one reference, which this takes and
     // drops at the end; the texture takes its own.
@@ -702,6 +800,45 @@ pub(crate) unsafe fn texture(
     let heap_props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
     // SAFETY: caller's contract.
     unsafe { texture_in(&TEXTURES, heap_props, false, device, desc, state) }
+}
+
+/// Like [`texture`], but only in free space of blocks already made: no
+/// block is made for it, so the card's memory in use does not grow. For a
+/// texture that would go to the PC's memory for want of room
+/// ([`holes_first`]). `None`: no block has a place for it.
+///
+/// # Safety
+/// `desc` is a valid description.
+pub(crate) unsafe fn texture_in_holes(
+    device: &ID3D12Device,
+    desc: *const D3D12_RESOURCE_DESC,
+    state: D3D12_RESOURCE_STATES,
+) -> Option<ID3D12Resource> {
+    let heap_props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    // SAFETY: caller's contract.
+    let made = unsafe { texture_in_with(&TEXTURES, heap_props, false, false, device, desc, state) };
+    HOLES_USED[usize::from(made.is_none())].fetch_add(1, Ordering::Relaxed);
+    made
+}
+
+/// Textures that went into free space of card blocks in place of the PC's
+/// memory, and those that found no place there ([`texture_in_holes`]).
+pub(crate) static HOLES_USED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Whether a texture the card has no room for tries the free space in card
+/// blocks before the PC's memory (`VICTORY_PC_HOLES=0`: straight to the
+/// PC's memory, as before).
+///
+/// "No room" is about the card's memory in use, which a texture put in a
+/// block already made does not change. In a 21-minute session (2026-11-30,
+/// RTX 4070 SUPER, budget 10,891 MB, a city drive at the end) the card stood
+/// at 11.0-11.7 GB with 91 texture blocks, of which 4.0-4.2 GB were free and
+/// 1.6-1.8 GB held, while 407,000 textures (43 GB in all) were made in the
+/// PC's memory: the card read them over the bus, its time a frame rose from
+/// 0-2 to 50-75 ms, and the frame rate fell from 27 to 10.
+pub(crate) fn holes_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PC_HOLES").is_none_or(|v| v != "0"))
 }
 
 /// Like [`texture`], but backed by PC system memory (L0) when card VRAM is full.
@@ -735,6 +872,23 @@ unsafe fn texture_in(
     desc: *const D3D12_RESOURCE_DESC,
     state: D3D12_RESOURCE_STATES,
 ) -> Option<ID3D12Resource> {
+    // SAFETY: caller's contract.
+    unsafe { texture_in_with(pool, heap_props, pc, true, device, desc, state) }
+}
+
+/// [`texture_in`]; `grow`: a block may be made when none has a place.
+///
+/// # Safety
+/// `desc` is a valid description.
+unsafe fn texture_in_with(
+    pool: &'static Mutex<Pool<ID3D12Heap>>,
+    heap_props: D3D12_HEAP_PROPERTIES,
+    pc: bool,
+    grow: bool,
+    device: &ID3D12Device,
+    desc: *const D3D12_RESOURCE_DESC,
+    state: D3D12_RESOURCE_STATES,
+) -> Option<ID3D12Resource> {
     if !on() {
         return None;
     }
@@ -754,9 +908,12 @@ unsafe fn texture_in(
         return None;
     }
     let ripe = if pc { Ripe::ALL } else { Ripe::now() };
-    let block_size = if pc { PC_BLOCK } else { BLOCK };
+    let block_size = if pc { PC_BLOCK } else { texture_block() };
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
     let (piece, heap, again) = lock(pool).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), ripe, || {
+        if !grow {
+            return None;
+        }
         if pc && crate::residency::upload_refused() {
             return None;
         }
@@ -843,11 +1000,14 @@ mod tests {
         assert_eq!(r.take(100, 64), Some(128));
         assert_eq!(r.take(28, 4), Some(100));
         assert_eq!(r.take(2000, 4), None);
+        assert_eq!(r.1, 1024 - 228, "free bytes counted");
+        assert_eq!(r.longest(), 1024 - 228);
         r.give(128, 100);
         r.give(0, 100);
         assert!(!r.whole(1024));
         r.give(100, 28);
         assert!(r.whole(1024));
+        assert_eq!(r.1, 1024);
     }
 
     /// A small piece takes the tightest hole, not the lowest range that fits:
@@ -1018,6 +1178,23 @@ mod tests {
         // SAFETY: a valid description.
         let Some(t) = (unsafe { texture(&host.device, &desc, D3D12_RESOURCE_STATE_COMMON) }) else { return };
         assert_eq!(crate::host::references(&t), 1, "what the texture holds is no reference to it");
+        assert!(pooled(&t) && crate::host::in_card_heap(&t), "cut from a block: may get an aliasing barrier");
+        // An allocation of its own in the card's memory may not (the runtime
+        // refuses the barrier: run exp1-vram).
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let mut own: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation.
+        unsafe { host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut own) }.unwrap();
+        let own = own.unwrap();
+        assert!(!pooled(&own) && !crate::host::in_card_heap(&own), "an allocation of its own");
+        // A texture for want of room goes into free space of a block made
+        // already (the one `t` lies in has room), never a new block.
+        // SAFETY: a valid description.
+        let blocks = lock(&TEXTURES).blocks();
+        let in_hole = unsafe { texture_in_holes(&host.device, &desc, D3D12_RESOURCE_STATE_COMMON) };
+        assert!(in_hole.as_ref().is_some_and(pooled), "placed in free space of a card block");
+        assert_eq!(lock(&TEXTURES).blocks(), blocks, "no block made for it");
+        drop(in_hole);
         let resting = || lock(&TEXTURES).resting.len();
         let before = resting();
         let other = t.clone();

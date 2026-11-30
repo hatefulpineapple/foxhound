@@ -284,11 +284,6 @@ fn mouse_stick(vx: f32, vy: f32, c: &Controls) -> (f32, f32) {
     (m * vx / speed, flip * m * vy / speed)
 }
 
-#[cfg(test)]
-fn fallback(keys: &[KeyState]) -> PadState {
-    fallback_with(keys, &Mouse::default(), &Controls::default())
-}
-
 fn fallback_with(keys: &[KeyState], mouse: &Mouse, c: &Controls) -> PadState {
     let has = |vk: u8| keys.iter().any(|k| k.virtual_key == vk);
     // Shift, Ctrl and Alt as either of their keys; mouse buttons from the mouse.

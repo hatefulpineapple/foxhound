@@ -121,17 +121,45 @@ pub const MODES: [u32; 6] = [
 /// The DLSS mode for a title that renders `render` for an output of
 /// `output`: of the modes whose optimal render size (`optimal`, from the
 /// library) holds `render` (DLSS makes its feature for that size and takes
-/// smaller ones as a sub-rectangle), the one with the smallest.
+/// smaller ones as a sub-rectangle), the one with the smallest. Where the
+/// library's sizes hold no mode for it, the same choice over DLSS's published
+/// scale factors ([`standard_size`]): a driver-side DLSS override (the NVIDIA
+/// app's) answered no size for any mode on an RTX 3070 (foxhound#10), and
+/// one answered ultra performance's for every mode on an RTX 3060, so every
+/// upscaling was refused and the picture stayed black.
 pub fn pick_mode(render: [u32; 2], output: [u32; 2], optimal: impl Fn(u32) -> Option<[u32; 2]>) -> Option<u32> {
+    if render[0] == 0 || render[1] == 0 || render[0] > output[0] || render[1] > output[1] {
+        return None;
+    }
+    pick_mode_by(render, output, &optimal).or_else(|| pick_mode_by(render, output, &|mode| standard_size(mode, output)))
+}
+
+/// [`pick_mode`] over the sizes `size_of` gives alone (no scale factors).
+pub fn pick_mode_by(render: [u32; 2], output: [u32; 2], size_of: &dyn Fn(u32) -> Option<[u32; 2]>) -> Option<u32> {
     if render[0] == 0 || render[1] == 0 || render[0] > output[0] || render[1] > output[1] {
         return None;
     }
     MODES
         .iter()
-        .filter_map(|&mode| optimal(mode).map(|size| (mode, size)))
+        .filter_map(|&mode| size_of(mode).map(|size| (mode, size)))
         .filter(|&(_, size)| size[0] >= render[0] && size[1] >= render[1] && size[0] <= output[0] && size[1] <= output[1])
         .min_by_key(|&(_, size)| u64::from(size[0]) * u64::from(size[1]))
         .map(|(mode, _)| mode)
+}
+
+/// A mode's render size for `output` by DLSS's published scale factors
+/// (rounded up), for when the library gives none ([`pick_mode`]).
+pub fn standard_size(mode: u32, output: [u32; 2]) -> Option<[u32; 2]> {
+    let (num, den) = match mode {
+        abi::DLSS_DLAA => (1, 1),
+        abi::DLSS_ULTRA_QUALITY => (77, 100),
+        abi::DLSS_MAX_QUALITY => (2, 3),
+        abi::DLSS_BALANCED => (58, 100),
+        abi::DLSS_MAX_PERFORMANCE => (1, 2),
+        abi::DLSS_ULTRA_PERFORMANCE => (1, 3),
+        _ => return None,
+    };
+    Some(output.map(|v| (v * num).div_ceil(den)))
 }
 
 // FidelityFX API upscale flags (`FFX_UPSCALE_ENABLE_*`).
@@ -382,7 +410,29 @@ mod tests {
         // Nothing for a render larger than the output, or empty.
         assert_eq!(pick_mode([2561, 1440], out, optimal_1440p), None);
         assert_eq!(pick_mode([0, 1440], out, optimal_1440p), None);
-        assert_eq!(pick_mode([1280, 720], out, |_| None), None);
+        // No size from the library (a driver-side override, foxhound#10):
+        // DLSS's scale factors choose, for every mode the title renders.
+        assert_eq!(pick_mode([1280, 720], out, |_| None), Some(abi::DLSS_MAX_PERFORMANCE));
+        assert_eq!(pick_mode([1706, 960], out, |_| None), Some(abi::DLSS_MAX_QUALITY));
+        assert_eq!(pick_mode([1484, 835], out, |_| None), Some(abi::DLSS_BALANCED));
+        assert_eq!(pick_mode([2560, 1440], out, |_| None), Some(abi::DLSS_DLAA));
+        assert_eq!(pick_mode([1280, 720], [1920, 1080], |_| None), Some(abi::DLSS_MAX_QUALITY));
+        // Sizes that hold none of them (an override answering 640x360 for
+        // every mode): the same.
+        assert_eq!(pick_mode([1706, 960], out, |_| Some([640, 360])), Some(abi::DLSS_MAX_QUALITY));
+        assert_eq!(pick_mode([2561, 1440], out, |_| None), None);
+        for (mode, sl) in [
+            (Mode::Dlaa, abi::DLSS_DLAA),
+            (Mode::Quality, abi::DLSS_MAX_QUALITY),
+            (Mode::Balanced, abi::DLSS_BALANCED),
+            (Mode::Performance, abi::DLSS_MAX_PERFORMANCE),
+            (Mode::UltraPerformance, abi::DLSS_ULTRA_PERFORMANCE),
+        ] {
+            assert_eq!(pick_mode(mode.render_size(out), out, |_| None), Some(sl), "{mode:?}");
+        }
+        assert_eq!(standard_size(abi::DLSS_MAX_QUALITY, out), Some([1707, 960]));
+        assert_eq!(pick_mode_by([1706, 960], out, &|_| None), None);
+        assert_eq!(pick_mode_by([1706, 960], out, &optimal_1440p), Some(abi::DLSS_MAX_QUALITY));
     }
 
     #[test]
