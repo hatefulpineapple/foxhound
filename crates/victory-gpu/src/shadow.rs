@@ -110,6 +110,8 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// CPU allocation for the address directory or one of its arenas.
+    address_memory: Option<crate::upload::Reservation>,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -3814,6 +3816,7 @@ impl Shadow {
             wc: AtomicU8::new(0),
             mapped: false,
             place: None,
+            address_memory: None,
         }
     }
 
@@ -5911,6 +5914,32 @@ pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
     spans
 }
 
+/// Live GPU copies for the physical-memory census. Opened title memory is
+/// already shared. List-only and retired copies are outside this snapshot.
+/// Each span carries its buffer's GPU address, so a copy the raw-address
+/// directory also numbers is recognised as the same placement.
+pub(crate) fn audit_spans() -> Vec<crate::memory_audit::Span> {
+    let mut spans = Vec::new();
+    let mut copied = std::collections::HashSet::new();
+    let mut note = |s: &Arc<Shadow>| {
+        if s.place.is_none() && copied.insert(Arc::as_ptr(s)) {
+            let (start, bytes) = s.span();
+            let buffer = s.buffer_gpu();
+            spans.push(crate::memory_audit::Span { start, bytes, buffer, placed_at: buffer });
+        }
+    };
+    for s in buffers_read().values().filter_map(|entry| entry.shadow.as_ref()) {
+        note(s);
+    }
+    for s in LOOSE.read().unwrap_or_else(|e| e.into_inner()).values() {
+        note(s);
+    }
+    for (s, _) in EXACT.map.read().unwrap_or_else(|e| e.into_inner()).values() {
+        note(s);
+    }
+    spans
+}
+
 /// The copy of the innermost title buffer holding `[address, address +
 /// len)`, made on first use. A `len` of 0 or 1 is an ask without a length
 /// (a root view: the caller reads on to the copy's end).
@@ -6229,6 +6258,11 @@ pub(crate) fn small_buffer_in(address: u64, len: u64, most: u64) -> bool {
         .any(|(key, entry)| entry.end > address && entry.end - key.0 <= most)
 }
 
+pub(crate) enum Address {
+    Title(u64),
+    Owned(crate::upload::Reservation),
+}
+
 /// A copy of the memory `[start, start + len)` (an arena of
 /// [`crate::memory`]'s, its directory, title memory around a small buffer)
 /// for the programs that find memory by address, on the card: the structures
@@ -6237,11 +6271,15 @@ pub(crate) fn small_buffer_in(address: u64, len: u64, most: u64) -> bool {
 /// What shaders write there by address is not brought back, so the copy is
 /// the only place that has it. The CPU's side holds the bytes as they were
 /// last taken, and only dwords that changed since go up.
-pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
+pub(crate) fn by_address(address: Address, len: u64) -> Option<Arc<Shadow>> {
     let host = host()?;
     if !cards() || !host.card_ready() {
         return None;
     }
+    let (start, memory) = match address {
+        Address::Title(start) => (start, None),
+        Address::Owned(memory) => (memory.address() as u64, Some(memory)),
+    };
     // At most so much on the card's own memory (4 GiB unless
     // `VICTORY_MEMORY_CARD_MB` says otherwise), and while it has room; past
     // that the side shaders see is in the PC's memory.
@@ -6269,6 +6307,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+    shadow.address_memory = memory;
     shadow.window = true;
     shadow.changes_only.store(true, Ordering::Relaxed);
     shadow.card = Some(Card {

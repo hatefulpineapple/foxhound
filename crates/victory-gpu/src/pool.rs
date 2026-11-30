@@ -772,19 +772,21 @@ pub(crate) fn pooled(texture: &ID3D12Resource) -> bool {
     unsafe { texture.GetPrivateData(&KEY, &mut size, None) }.is_ok()
 }
 
-/// Makes `texture` give `piece` back when the last reference to it goes.
-fn give_back_with(texture: &ID3D12Resource, piece: Piece, pc: bool) {
+/// Publishes only textures that can return their piece on destruction.
+fn give_back_with(texture: ID3D12Resource, piece: Piece, pc: bool) -> Option<ID3D12Resource> {
     let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece, pc }));
-    // SAFETY: a COM object of ours with one reference, which this takes and
-    // drops at the end; the texture takes its own.
-    unsafe {
-        let object = IUnknown::from_raw(made.cast());
-        if texture.SetPrivateDataInterface(&KEY, &object).is_err() {
-            // Never given back: the piece stays taken, nothing is reused
-            // under a texture that may be alive.
-            std::mem::forget(object);
-        }
+    // SAFETY: a COM object of ours with one reference, which this takes.
+    let object = unsafe { IUnknown::from_raw(made.cast()) };
+    // SAFETY: both objects are live; on success the texture takes a reference.
+    if let Err(error) = unsafe { texture.SetPrivateDataInterface(&KEY, &object) } {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| tracing::warn!(%error, pc, "could not attach texture pool reclamation; discarding the placed texture"));
+        // The texture has not been published or submitted. Destroy it before
+        // dropping the callback, which returns the piece to the pool.
+        drop(texture);
+        return None;
     }
+    Some(texture)
 }
 
 /// A texture of `desc` (no target, depth or unordered access) in a block;
@@ -946,7 +948,7 @@ unsafe fn texture_in_with(
             if !pc {
                 HELD.fetch_add(piece.len, Ordering::Relaxed);
             }
-            give_back_with(&made, piece, pc);
+            let made = give_back_with(made, piece, pc)?;
             made_now(&made);
             #[cfg(feature = "diagnostics")]
             {

@@ -1284,6 +1284,7 @@ pub(crate) struct HostTexture {
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
     /// every texture of every draw is asked about).
     flags: u32,
+    target_lifetime: Option<crate::memory_audit::TargetLifetime>,
 }
 
 /// What a host copy was filled with last: the first level of it and the
@@ -1822,6 +1823,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             None => HostTexture::new(texture, state),
         };
         host.base = base;
+        host.target_lifetime = crate::memory_audit::TargetLifetime::new(host.bytes, host.flags);
         host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
         if base > 0 {
             HELD[0].fetch_add(1, Relaxed);
@@ -2392,7 +2394,11 @@ pub(crate) fn let_go_idle() {
             crate::host::retire(made);
         }
     }
-    let memory = crate::host::host().and_then(|h| h.video_memory());
+    let gpu = crate::host::host();
+    let memory = gpu.and_then(|h| h.video_memory());
+    let mut mip_reclaim = gpu.and_then(|h| {
+        crate::tiles::MipReclaim::begin(&h.device, || memory.is_some() && !room(memory))
+    });
     static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let keep = *KEEP
         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
@@ -2463,6 +2469,12 @@ pub(crate) fn let_go_idle() {
                     && crate::host::references(&host.texture) == 1
             });
             if idle {
+                if let Some((batch, gpu)) = mip_reclaim.as_mut().zip(gpu)
+                    && let Some(tiled_host) = made.as_ref().and_then(|(host, twin)| twin.is_none().then_some(host))
+                    && batch.trim(gpu.queue(), tiled_host)
+                {
+                    continue;
+                }
                 // Under the lock: the next use must not find the staging
                 // state of the texture let go (it says "uploaded").
                 crate::texture::unstage(at as This);
@@ -2489,6 +2501,9 @@ pub(crate) fn let_go_idle() {
             }
             crate::host::retire(host);
         }
+    }
+    if let Some((batch, gpu)) = mip_reclaim.zip(gpu) {
+        batch.submit(gpu.queue());
     }
     back_to_card(&all, memory);
     SWEPT_US[0].fetch_add(1, Relaxed);
@@ -2777,6 +2792,7 @@ impl HostTexture {
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
+            target_lifetime: None,
         }
     }
 
@@ -2802,6 +2818,7 @@ impl HostTexture {
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
+            target_lifetime: None,
         }
     }
 }
@@ -2810,6 +2827,9 @@ impl HostTexture {
 impl Drop for HostTexture {
     fn drop(&mut self) {
         use std::sync::atomic::Ordering::Relaxed;
+        if let Some(lifetime) = self.target_lifetime.take() {
+            lifetime.owner_dropped(&self.texture);
+        }
         HOST_TEXTURES[0].fetch_sub(1, Relaxed);
         HOST_TEXTURES[1].fetch_sub(self.bytes, Relaxed);
         if self.filled {
@@ -3211,6 +3231,9 @@ impl OnDemand {
         let (changed, waiting) = tiled.uploaded(&self.0.texture, held, room(crate::host::host().and_then(|h| h.video_memory())));
         if changed {
             crate::descriptor::host::levels_changed(memory);
+            if tiled.needs_restore_publication() {
+                crate::descriptor::host::levels_changed_after(memory);
+            }
         }
         if waiting {
             crate::tiles::STATS[9].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3224,6 +3247,9 @@ impl OnDemand {
             && tiled.card_wrote(&self.0.texture, levels)
         {
             crate::descriptor::host::levels_changed(memory);
+            if tiled.needs_restore_publication() {
+                crate::descriptor::host::levels_changed_after(memory);
+            }
         }
     }
 }
@@ -3378,6 +3404,9 @@ impl Drop for Resource {
         // A running submission may still read the host copy (and a depth
         // texture's colour twin).
         if let Some((host, twin)) = made {
+            if let Some(lifetime) = &host.target_lifetime {
+                lifetime.title_released();
+            }
             crate::host::retire(host);
             if let Some(twin) = twin {
                 crate::host::retire(twin);

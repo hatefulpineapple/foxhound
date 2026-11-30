@@ -273,6 +273,13 @@ pub(crate) fn place(device: &ID3D12Device, heap: &ID3D12Heap, offset: u64, size:
 // census needs them to say which view memory is one run of a section (one
 // placed buffer could show it) and which is scattered pages.
 
+struct Section {
+    bytes: u64,
+    committed: bool,
+    generation: u64,
+}
+
+#[derive(Default)]
 struct Views {
     /// By address: bytes, the section's handle, the offset in it.
     views: BTreeMap<usize, (usize, usize, u64)>,
@@ -283,8 +290,9 @@ struct Views {
     pages: BTreeMap<(usize, u64), Vec<usize>>,
     /// Of those, how many are shown more than once.
     pages_twice: usize,
-    /// Sections by handle: bytes, and whether made committed.
-    sections: Vec<(usize, u64, bool)>,
+    /// Live sections by handle. A recycled handle gets a new generation.
+    sections: BTreeMap<usize, Section>,
+    generation: u64,
     /// Our own view of a whole section, by its handle (0: the host gave
     /// none), made when first asked for ([`beside`]) and kept.
     whole: Vec<(usize, usize)>,
@@ -296,7 +304,8 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     views: BTreeMap::new(),
     pages: BTreeMap::new(),
     pages_twice: 0,
-    sections: Vec::new(),
+    sections: BTreeMap::new(),
+    generation: 0,
     whole: Vec::new(),
 });
 
@@ -312,11 +321,10 @@ fn views_mut() -> std::sync::RwLockWriteGuard<'static, Views> {
 /// if with `SEC_COMMIT` (only such a section can be opened as a heap).
 pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
     let mut v = views_mut();
-    v.sections.retain(|s| s.0 != section);
     // A handle's number given out again: the view was of the section that
     // had it before (it stays mapped: someone may be writing through it).
     v.whole.retain(|w| w.0 != section);
-    v.sections.push((section, bytes, committed));
+    v.note_section(section, bytes, committed);
 }
 
 /// The runtime lets go of a section, and of its handle: no view the title
@@ -324,6 +332,7 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
 pub fn title_memory_section_gone(section: usize) {
     let whole = {
         let mut v = views_mut();
+        v.sections.remove(&section);
         let at = v.whole.iter().position(|w| w.0 == section);
         at.map(|i| v.whole.swap_remove(i).1)
     };
@@ -332,6 +341,27 @@ pub fn title_memory_section_gone(section: usize) {
         // in a view the title saw and holds off its unmapping
         // (`crate::watch::title_memory_reading`), which came before this.
         unsafe { mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: base as *mut c_void }) };
+    }
+}
+
+/// Take both sets of ranges under the same XMem mapping snapshot.
+pub(crate) fn physical_backings(
+    spans: [&[crate::memory_audit::Span]; 2],
+) -> [Vec<crate::memory_audit::Backing>; 2] {
+    let v = views();
+    spans.map(|spans| v.physical_backings(spans))
+}
+
+impl Views {
+    fn note_section(&mut self, handle: usize, bytes: u64, committed: bool) {
+        self.generation += 1;
+        self.sections.insert(handle, Section { bytes, committed, generation: self.generation });
+    }
+
+    fn physical_backings(&self, spans: &[crate::memory_audit::Span]) -> Vec<crate::memory_audit::Backing> {
+        crate::memory_audit::resolve_backings(spans, &self.views, |handle| {
+            self.sections.get(&handle).map(|section| (section.generation, section.bytes))
+        })
     }
 }
 
@@ -595,7 +625,7 @@ pub(crate) fn beside(at: usize, len: usize) -> Option<usize> {
     let base = match v.whole.iter().find(|w| w.0 == section) {
         Some(w) => w.1,
         None => {
-            let &(_, bytes, _) = v.sections.iter().find(|s| s.0 == section)?;
+            let bytes = v.sections.get(&section)?.bytes;
             // SAFETY: the whole of a section the runtime made; a view the
             // title sees is of it, so its handle is open.
             let base = unsafe { mem::MapViewOfFile(section as _, mem::FILE_MAP_WRITE, 0, 0, bytes as usize) }.Value as usize;
@@ -1189,11 +1219,11 @@ fn census_of(spans: &[(u64, u64, bool)]) -> Vec<String> {
         bytes >> 20,
         big >> 20
     ));
-    for &(_, bytes, committed) in &v.sections {
+    for section in v.sections.values() {
         lines.push(format!(
             "census, a section of {} MB, {}",
-            bytes >> 20,
-            if committed { "committed: it can be opened as one heap" } else { "reserved: refused as a heap until it is made with SEC_COMMIT" }
+            section.bytes >> 20,
+            if section.committed { "committed: it can be opened as one heap" } else { "reserved: refused as a heap until it is made with SEC_COMMIT" }
         ));
     }
     lines
@@ -1312,6 +1342,38 @@ pub(crate) fn tick() {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn physical_backing_tracks_aliases_remaps_and_recycled_handles() {
+        let mut v = Views::default();
+        let (first, alias) = (4 * K64, 8 * K64);
+        let (handle, second) = (1, 2);
+        v.note_section(handle, 2 * K64 as u64, true);
+        v.note_section(second, 2 * K64 as u64, true);
+        v.views.insert(first, (K64, handle, 0));
+        v.views.insert(alias, (K64, handle, 0));
+        let span = |at: usize, bytes: usize| {
+            [crate::memory_audit::Span { start: at as u64, bytes: bytes as u64, buffer: 0x1000, placed_at: 0x1000 }]
+        };
+        let partial = v.physical_backings(&span(first + 8, 16));
+        assert_eq!(partial, v.physical_backings(&span(alias + 8, 16)));
+        assert_eq!((partial[0].offset, partial[0].bytes), (8, 16));
+        assert_eq!(v.physical_backings(&span(first + K64 - 8, 16))[0].bytes, 8);
+
+        v.views.insert(alias, (K64, handle, K64 as u64));
+        let remapped = v.physical_backings(&span(alias + 8, 16));
+        assert_eq!(remapped[0].generation, partial[0].generation);
+        assert_eq!(remapped[0].offset, K64 as u64 + 8);
+        v.views.insert(alias, (K64, second, 0));
+        assert_ne!(v.physical_backings(&span(alias + 8, 16))[0].generation, partial[0].generation);
+
+        v.views.remove(&first);
+        v.sections.remove(&handle);
+        assert!(v.physical_backings(&span(first, K64)).is_empty());
+        v.note_section(handle, K64 as u64, true);
+        v.views.insert(first, (K64, handle, 0));
+        assert_ne!(v.physical_backings(&span(first + 8, 16))[0].generation, partial[0].generation);
+    }
 
     /// Views as the runtime tells them: a range inside one view, or over
     /// views that continue each other in one section, is one run; over
@@ -1458,6 +1520,170 @@ pub(crate) mod tests {
         assert!(probe.section_reads && probe.section_writes, "a committed section in place");
         assert!(probe.section_outlives_views, "the section's heap does not depend on views");
         assert!(probe.reserved_section_refused, "a reserved section is refused");
+    }
+
+    #[test]
+    fn warp_readback_keeps_old_backing_separate_after_a_remap() {
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = warp() else { return };
+        let mut rig = Rig::new(&device).unwrap();
+        // SAFETY: the section and placeholder are the test's own. All
+        // mapped views are removed before the section and placeholder go.
+        unsafe {
+            let invalid = windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+            let process = windows_sys::Win32::System::Threading::GetCurrentProcess();
+            let section = mem::CreateFileMappingW(
+                invalid, std::ptr::null(), mem::PAGE_READWRITE | mem::SEC_COMMIT,
+                0, (2 * K64) as u32, std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            let at = mem::VirtualAlloc2(
+                process, std::ptr::null(), K64, mem::MEM_RESERVE | mem::MEM_RESERVE_PLACEHOLDER,
+                mem::PAGE_NOACCESS, std::ptr::null_mut(), 0,
+            );
+            assert!(!at.is_null());
+            title_memory_section(section as usize, 2 * K64 as u64, true);
+            let heap = open(&device, From::Section(section as usize)).unwrap();
+            let before = place(&device, &heap, 0, K64 as u64).unwrap();
+            let after = place(&device, &heap, K64 as u64, K64 as u64).unwrap();
+            let spans = [crate::memory_audit::Span { start: at as u64, bytes: 16, buffer: 0, placed_at: 0 }];
+            let show = |offset: u64| {
+                let view = mem::MapViewOfFile3(
+                    section, process, at, offset, K64, mem::MEM_REPLACE_PLACEHOLDER,
+                    mem::PAGE_READWRITE, std::ptr::null_mut(), 0,
+                );
+                assert_eq!(view.Value, at);
+                title_memory_view(at as usize, K64, section as usize, offset);
+                view
+            };
+            let forget = |view| {
+                views_gone(at as usize, K64);
+                assert_ne!(mem::UnmapViewOfFile2(process, view, mem::MEM_PRESERVE_PLACEHOLDER), 0);
+            };
+
+            let view = show(0);
+            let original = physical_backings([&spans, &[]])[0][0];
+            at.cast::<[u8; 16]>().write([0x53; 16]);
+            assert_eq!(rig.fetch(&before, 0, 16).unwrap(), [0x53; 16]);
+            forget(view);
+            assert!(physical_backings([&spans, &[]])[0].is_empty());
+            let view = show(K64 as u64);
+            let remapped = physical_backings([&spans, &[]])[0][0];
+            assert_eq!(remapped.generation, original.generation);
+            assert_eq!(remapped.offset, K64 as u64);
+            at.cast::<[u8; 16]>().write([0xa2; 16]);
+            rig.store(&before, 0, &[0xe1; 16]).unwrap();
+            assert_eq!(at.cast::<[u8; 16]>().read(), [0xa2; 16]);
+            assert_eq!(rig.fetch(&after, 0, 16).unwrap(), [0xa2; 16]);
+            assert_eq!(rig.fetch(&before, 0, 16).unwrap(), [0xe1; 16]);
+            forget(view);
+            drop((before, after, heap));
+            title_memory_section_gone(section as usize);
+            windows_sys::Win32::Foundation::CloseHandle(section);
+            assert_ne!(mem::VirtualFree(at, 0, mem::MEM_RELEASE), 0);
+        }
+    }
+
+    #[test]
+    fn warp_reuses_a_render_target_heap_after_fence_and_full_clear() {
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM};
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = warp() else { return };
+        let mut rig = Rig::new(&device).unwrap();
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 4,
+            Height: 4,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let descriptions = [desc, D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R16G16_UNORM, ..desc }];
+        // SAFETY: one fully specified texture description per query.
+        let allocations = descriptions.map(|desc| unsafe { device.GetResourceAllocationInfo(0, &[desc]) });
+        let bytes = allocations.iter().map(|a| a.SizeInBytes).max().unwrap();
+        let alignment = allocations.iter().map(|a| a.Alignment).max().unwrap();
+        assert!(bytes < u64::MAX && alignment != 0);
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: new test heap and descriptor heap, both on the test device.
+        let (heap, descriptors): (ID3D12Heap, ID3D12DescriptorHeap) = unsafe {
+            device.CreateHeap(
+                &D3D12_HEAP_DESC {
+                    SizeInBytes: bytes.next_multiple_of(alignment),
+                    Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    Alignment: alignment,
+                    Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES,
+                },
+                &mut heap,
+            ).unwrap();
+            let descriptors = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                NumDescriptors: 1,
+                ..Default::default()
+            }).unwrap();
+            (heap.unwrap(), descriptors)
+        };
+        for (desc, colour, pixel) in [
+            (descriptions[0], [1.0, 0.0, 0.0, 1.0], [255, 0, 0, 255]),
+            (descriptions[1], [0.0, 1.0, 0.0, 1.0], [0, 0, 255, 255]),
+        ] {
+            let mut target: Option<ID3D12Resource> = None;
+            let mut layout = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+            let mut total = 0;
+            // SAFETY: the heap fits this description at offset zero.
+            let (target, rtv) = unsafe {
+                device.CreatePlacedResource(&heap, 0, &desc, D3D12_RESOURCE_STATE_RENDER_TARGET, None, &mut target).unwrap();
+                device.GetCopyableFootprints(&desc, 0, 1, 0, Some(&mut layout), None, None, Some(&mut total));
+                let target = target.unwrap();
+                let rtv = descriptors.GetCPUDescriptorHandleForHeapStart();
+                device.CreateRenderTargetView(&target, None, rtv);
+                (target, rtv)
+            };
+            let back = rig.committed(D3D12_HEAP_TYPE_READBACK, total, D3D12_RESOURCE_STATE_COPY_DEST).unwrap();
+            // SAFETY: all resources and both copy locations live until the
+            // test queue's fence. The clear initializes the whole target
+            // after its alias barrier, before any copy reads it.
+            rig.run(|list| unsafe {
+                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                            pResourceBefore: std::mem::ManuallyDrop::new(None),
+                            pResourceAfter: std::mem::transmute_copy(&target),
+                        }),
+                    },
+                }]);
+                list.ClearRenderTargetView(rtv, &colour, None);
+                list.ResourceBarrier(&[crate::host::transition(&target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                let to = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&back),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: layout },
+                };
+                let from = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&target),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+            }).unwrap();
+            let mut data = std::ptr::null_mut();
+            // SAFETY: the fence has finished; the footprint for each row
+            // lies in the mapped readback buffer.
+            unsafe {
+                back.Map(0, None, Some(&mut data)).unwrap();
+                for y in 0..desc.Height as usize {
+                    let start = layout.Offset as usize + y * layout.Footprint.RowPitch as usize;
+                    let row = std::slice::from_raw_parts(data.cast::<u8>().add(start), desc.Width as usize * pixel.len());
+                    assert!(row.chunks_exact(pixel.len()).all(|p| p == pixel));
+                }
+                back.Unmap(0, None);
+            }
+        }
     }
 
     /// Stage 1's own call on the software adapter: a title buffer that

@@ -74,7 +74,8 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::descriptor::host::HostHeap;
 use crate::host::{HostList, host};
-use crate::shadow::Shadow;
+use crate::shadow::{Address, Shadow};
+use crate::upload::Reservation;
 
 /// Copies that can be numbered (the run of heap slots is one longer).
 const COPIES: u32 = (1 << 12) - 1;
@@ -160,6 +161,11 @@ struct Memory {
     sweep: usize,
     /// Windows of title memory itself ([`Memory::map`]).
     windows: usize,
+    /// For the census: (start, bytes, buffer GPU address) of the windows
+    /// above, and of ordinary buffers the directory shares with the shadow
+    /// path (the same placement the shadow census reports).
+    audit_windows: Vec<(u64, u64, u64)>,
+    audit_shared: Vec<(u64, u64, u64)>,
     /// Packed structures the builder came to: the frame it last did.
     packed: HashMap<u64, Packed>,
     /// Their addresses in the order they came, and where the sweep is.
@@ -211,6 +217,32 @@ unsafe impl Send for Memory {}
 
 static MEMORY: Mutex<Option<Memory>> = Mutex::new(None);
 
+/// Raw-address copies for the physical-memory census: arena pages at their
+/// offset in the arena's buffer, windows of title memory, and ordinary
+/// buffers the directory shares with the shadow path. A shared buffer
+/// carries the same placement identity as in the shadow census, so the two
+/// paths naming it count as one placement, not two copies.
+pub(crate) fn audit_spans() -> Vec<crate::memory_audit::Span> {
+    let memory = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    memory.as_ref().map_or_else(Vec::new, |m| {
+        let mut spans = Vec::new();
+        for (page, held) in &m.pages {
+            let copy = &m.copies[held.copy];
+            let buffer = copy.buffer_gpu();
+            spans.push(crate::memory_audit::Span {
+                start: page * PAGE,
+                bytes: PAGE,
+                buffer,
+                placed_at: buffer + (held.at as u64 - copy.span().0),
+            });
+        }
+        for &(start, bytes, buffer) in m.audit_windows.iter().chain(m.audit_shared.iter()) {
+            spans.push(crate::memory_audit::Span { start, bytes, buffer, placed_at: buffer });
+        }
+        spans
+    })
+}
+
 /// What a draw binds.
 pub(crate) struct Ready {
     pub(crate) directory: u64,
@@ -224,8 +256,9 @@ impl Memory {
         let host = host()?;
         let bytes = u64::from(MEMORY_PAGES) * 8;
         // Zeroed, and watched for writes as the title's memory is.
-        let entries = crate::upload::reserve(bytes as usize)?;
-        let directory = crate::shadow::by_address(entries as u64, bytes)?;
+        let entries = Reservation::new(bytes as usize)?;
+        let address = entries.address();
+        let directory = crate::shadow::by_address(Address::Owned(entries), bytes)?;
         crate::host::name(&directory.buffer, || "title memory by address: directory".into());
         let (faults, data) = host.shared_buffer(u64::from(MEMORY_FAULTS) * 4)?;
         crate::host::name(&faults, || "title memory by address: faults".into());
@@ -235,7 +268,7 @@ impl Memory {
         let gpu = unsafe { faults.GetGPUVirtualAddress() };
         tracing::info!("title memory by address: a shader reads or writes through raw addresses");
         Some(Memory {
-            directory: (entries as *mut u32, directory),
+            directory: (address as *mut u32, directory),
             faults: (faults, data.cast::<u32>(), gpu),
             copies: Vec::new(),
             numbers: HashMap::new(),
@@ -244,6 +277,8 @@ impl Memory {
             order: Vec::new(),
             sweep: 0,
             windows: 0,
+            audit_windows: Vec::new(),
+            audit_shared: Vec::new(),
             packed: HashMap::new(),
             packed_order: Vec::new(),
             packed_sweep: 0,
@@ -341,6 +376,11 @@ impl Memory {
             // copy of its own is given this copy too.
             if fresh {
                 let (first, len) = shadow.span();
+                // The shadow census reports this same buffer; the census
+                // tells the two paths apart by its placement, not its range.
+                if crate::memory_audit::enabled() && !shadow.in_place() {
+                    self.audit_shared.push((first, len, shadow.buffer_gpu()));
+                }
                 let mut at = first.next_multiple_of(PAGE);
                 while at + PAGE <= first + len && at / PAGE < u64::from(MEMORY_PAGES) - 1 {
                     let entry = self.entry(at / PAGE);
@@ -360,12 +400,16 @@ impl Memory {
         // Small title buffers in it: what the builder stores in them comes
         // back, so title memory itself.
         if self.windows < WINDOWS && crate::shadow::small_buffer_in(start, PAGE, BACK) {
-            if let Some(shadow) = crate::shadow::by_address(start, PAGE)
-                && let Some(n) = self.number(shadow)
-            {
-                self.windows += 1;
-                fill(self.entry(page), n, 0);
-                return true;
+            if let Some(shadow) = crate::shadow::by_address(Address::Title(start), PAGE) {
+                let buffer = shadow.buffer_gpu();
+                if let Some(n) = self.number(shadow) {
+                    self.windows += 1;
+                    if crate::memory_audit::enabled() {
+                        self.audit_windows.push((start, PAGE, buffer));
+                    }
+                    fill(self.entry(page), n, 0);
+                    return true;
+                }
             }
             return false;
         }
@@ -390,10 +434,11 @@ impl Memory {
 
     /// Another arena's pages.
     fn another(&mut self) -> bool {
-        let Some(at) = crate::upload::reserve(ARENA as usize) else {
+        let Some(arena) = Reservation::new(ARENA as usize) else {
             return false;
         };
-        let Some(n) = crate::shadow::by_address(at as u64, ARENA).and_then(|s| self.number(s)) else {
+        let at = arena.address();
+        let Some(n) = crate::shadow::by_address(Address::Owned(arena), ARENA).and_then(|s| self.number(s)) else {
             return false;
         };
         self.arenas.push((n, at));
@@ -707,12 +752,12 @@ impl Memory {
     /// (instances of a top-level build: a structure's address is their last
     /// 8 bytes): the first page of each.
     fn named_in_upload(&mut self, address: u64) {
-        let Some((from, len)) = crate::upload::block(address as usize) else {
+        let Some(block) = crate::upload::block(address as usize) else {
             return;
         };
         // SAFETY: the block is handed out and stays mapped; the title wrote
         // it before it recorded the dispatch.
-        let words = unsafe { std::slice::from_raw_parts(from as *const u64, len / 8) };
+        let words = unsafe { std::slice::from_raw_parts(block.at as *const u64, block.len / 8) };
         let mut seen = std::collections::HashSet::new();
         for &word in words {
             if word & 0xFF == 0 && (1 << 32..1 << 37).contains(&word) && seen.insert(word / PAGE) && self.map(word / PAGE) {

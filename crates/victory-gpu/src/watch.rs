@@ -175,6 +175,17 @@ impl Journal {
             out.extend(self.written.range(first..last).map(|(&p, &w)| (p, w)));
         }
     }
+
+    /// Whether any page of `[first, last)` was found written by an asking
+    /// after `since`, by the same fast path as [`Self::written_in_into`]:
+    /// the O(1) mirror for narrow spans, the ordered journal beyond.
+    fn written_newer(&self, first: usize, last: usize, since: u64) -> bool {
+        if last.saturating_sub(first) <= 4 {
+            (first..last).any(|page| self.written_fast.get(&page).is_some_and(|&w| w > since))
+        } else {
+            self.written.range(first..last).any(|(_, &w)| w > since)
+        }
+    }
 }
 
 fn merge_ahead(ahead: &mut Vec<(usize, usize)>) {
@@ -979,6 +990,30 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
 /// avoid per-call heap allocations on hot refresh paths.
 pub(crate) fn writes_into(start: usize, end: usize, guarded: bool, out: &mut Vec<(usize, u64)>) -> Option<u64> {
     out.clear();
+    writes_with(start, end, guarded, |j, first, last| j.written_in_into(first, last, out)).map(|(now, ())| now)
+}
+
+/// Asks the same journal as [`writes`] when only the presence of a newer
+/// write matters: whether any page of `[start, end)` was found written by an
+/// asking after `since`, and this asking's number. What the asking finds is
+/// noted in the journal exactly as [`writes`] notes it, so a later list of
+/// individual pages still sees the writes this summary was the first to
+/// read. Texture refreshes avoid collecting the page records (VIctory-NVIDIA
+/// 06ff01a, PR #2795).
+pub(crate) fn writes_since(start: usize, end: usize, guarded: bool, since: u64) -> Option<(u64, bool)> {
+    writes_with(start, end, guarded, |j, first, last| j.written_newer(first, last, since))
+}
+
+/// The one asking path of [`writes_into`] and [`writes_since`]: `read`
+/// projects the journal's answer for pages `[first, last)` at each point
+/// where an answer is taken, after what the kernel or the guards found was
+/// noted. The projection never changes what is noted.
+fn writes_with<T>(
+    start: usize,
+    end: usize,
+    guarded: bool,
+    mut read: impl FnMut(&Journal, usize, usize) -> T,
+) -> Option<(u64, T)> {
     // Guarding asks Windows about the pages and protects them: a lazy view
     // is none to it yet. (Not so a view in the books alone, which is
     // guarded there: [`use_soft_views`].)
@@ -987,15 +1022,8 @@ pub(crate) fn writes_into(start: usize, end: usize, guarded: bool, out: &mut Vec
     }
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // Asked ahead with the submission's other ranges: the journal has it.
-    let ahead = |j: &Journal, out: &mut Vec<(usize, u64)>| -> Option<u64> {
-        if j.ahead_contains(first, last) {
-            j.written_in_into(first, last, out);
-            Some(j.ahead_asked)
-        } else {
-            None
-        }
-    };
-    if let Some(known) = ahead(&journal(), out) {
+    let mut ahead = |j: &Journal| j.ahead_contains(first, last).then(|| (j.ahead_asked, read(j, first, last)));
+    if let Some(known) = ahead(&journal()) {
         return Some(known);
     }
     // Read-only since an asking noted it: the bits first, then the journal.
@@ -1006,13 +1034,13 @@ pub(crate) fn writes_into(start: usize, end: usize, guarded: bool, out: &mut Vec
             crate::faultbook::note(crate::faultbook::What::Known, first, last, 0);
         }
         let j = journal();
-        j.written_in_into(first, last, out);
-        return Some(next_asking());
+        let got = read(&j, first, last);
+        return Some((next_asking(), got));
     }
     // Asked, and the answer noted, with the range held: nothing else asks
     // about any of it in between.
     let _range = Asking::hold(first, last);
-    if let Some(known) = ahead(&journal(), out) {
+    if let Some(known) = ahead(&journal()) {
         return Some(known);
     }
     let mut guards_asked = false;
@@ -1045,17 +1073,16 @@ pub(crate) fn writes_into(start: usize, end: usize, guarded: bool, out: &mut Vec
     if pages.is_empty() {
         // Nothing to note: the others may go on reading.
         let j = journal();
-        j.written_in_into(first, last, out);
-        return Some(next_asking());
+        let got = read(&j, first, last);
+        return Some((next_asking(), got));
     }
-    let now = {
+    let (now, got) = {
         let mut j = journal_mut();
         let now = next_asking();
         for &(page, parts) in &pages {
             j.note(page, parts, now);
         }
-        j.written_in_into(first, last, out);
-        now
+        (now, read(&j, first, last))
     };
     // Noted: what the guards made clean of it is known by its bits from
     // now on. (The range is still held: no other asking of any of it came
@@ -1063,7 +1090,7 @@ pub(crate) fn writes_into(start: usize, end: usize, guarded: bool, out: &mut Vec
     if guards_asked && light() {
         publish(&pages.iter().map(|p| p.0).collect::<Vec<_>>());
     }
-    Some(now)
+    Some((now, got))
 }
 
 /// Whether nothing of `[start, end)` was written that a copy with the notes
@@ -3793,6 +3820,35 @@ mod parts_tests {
         assert_eq!(j.note(9, 0b100, 9), 0);
         assert_eq!(j.parts_since(9, 5), 0b100);
     }
+
+    /// The summary projection ([`Journal::written_newer`]) by both lookup
+    /// paths: the O(1) mirror for narrow spans, the ordered journal beyond.
+    #[test]
+    fn a_summary_of_writes_newer_than_an_asking() {
+        let mut j = Journal {
+            written: BTreeMap::new(),
+            written_fast: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
+            parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
+            ahead: Vec::new(),
+            ahead_asked: 0,
+            kept: false,
+        };
+        // Narrow span (at most four pages): the mirror.
+        j.note(10, WHOLE, 3);
+        j.note(12, WHOLE, 5);
+        assert!(j.written_newer(10, 13, 2));
+        assert!(j.written_newer(10, 13, 3));
+        assert!(!j.written_newer(10, 13, 5));
+        assert!(!j.written_newer(10, 12, 3));
+        assert!(!j.written_newer(13, 14, 0));
+        // Wide span: the ordered journal.
+        for page in 20..30 {
+            j.note(page, WHOLE, 7);
+        }
+        assert!(j.written_newer(20, 30, 6));
+        assert!(!j.written_newer(20, 30, 7));
+        assert!(!j.written_newer(30, 40, 0));
+    }
 }
 
 #[cfg(test)]
@@ -3828,6 +3884,19 @@ mod tests {
         let (later, again) = writes(p + PAGE, p + 2 * PAGE, false).expect("watched");
         assert!(later > now);
         assert_eq!(new(again), [(p / PAGE + 1, now)]);
+        // The summary asking ([`writes_since`]) answers from the same
+        // journal without collecting the pages (VIctory-NVIDIA 06ff01a).
+        assert_eq!(writes_since(start, end, false, none).map(|(_, changed)| changed), Some(true));
+        assert_eq!(writes_since(start, end, false, now).map(|(_, changed)| changed), Some(false));
+        assert_eq!(writes_since(start, p + PAGE, false, none).map(|(_, changed)| changed), Some(false));
+        // The summary can be the first observer too, without losing writes
+        // that a later list of individual pages still needs.
+        // SAFETY: committed pages of ours.
+        unsafe { ((p + 2 * PAGE + 8) as *mut u8).write(2) };
+        let (summary, changed) = writes_since(start, end, false, later).expect("watched");
+        assert!(changed);
+        let (_, after_summary) = writes(start, end, false).expect("watched");
+        assert_eq!(after_summary.into_iter().filter(|&(_, w)| w > later).collect::<Vec<_>>(), [(p / PAGE + 2, summary)]);
         let mut plain = vec![0u8; PAGE];
         assert!(
             writes(
@@ -4328,6 +4397,69 @@ mod tests {
             unsafe { (at as *mut u8).write_volatile(1) };
         }
         assert_eq!(refresh(), [early / PAGE, late / PAGE]);
+    }
+
+    /// The guarded path of the summary asking ([`writes_since`]): what the
+    /// guards find is noted for a later list of individual pages, and a
+    /// write after the summary is seen by both.
+    #[test]
+    fn a_guarded_summary_notes_what_a_later_list_reads() {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
+            SEC_RESERVE, UnmapViewOfFile,
+        };
+
+        const SIZE: usize = 3 * BLOCK;
+        struct View(MEMORY_MAPPED_VIEW_ADDRESS);
+        impl Drop for View {
+            fn drop(&mut self) {
+                title_memory_unmapping(self.0.Value as usize, SIZE);
+                // SAFETY: our view is still mapped.
+                unsafe { UnmapViewOfFile(self.0) };
+            }
+        }
+        // SAFETY: a new reserved pagefile section, as in the test above.
+        let view = unsafe {
+            let section = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE | SEC_RESERVE,
+                0,
+                SIZE as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            let view = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, SIZE);
+            CloseHandle(section);
+            assert!(!view.Value.is_null());
+            View(view)
+        };
+        let start = view.0.Value as usize;
+        let commit = |at: usize, len| {
+            // SAFETY: these pages belong to our reserved view.
+            let committed = unsafe { VirtualAlloc(at as _, len, MEM_COMMIT, PAGE_READWRITE) };
+            assert_eq!(committed as usize, at);
+        };
+        commit(start, BLOCK);
+        // The summary is the first observer: the guards' answer is noted.
+        let (now, changed) = writes_since(start, start + SIZE, true, 0).expect("guarded");
+        assert!(changed);
+        let (_, listed) = writes(start, start + SIZE, true).expect("guarded");
+        assert!(listed.iter().any(|&(p, w)| p == start / PAGE && w == now), "{listed:?}");
+        // Nothing newer: the summary says so without collecting.
+        let (later, again) = writes_since(start, start + SIZE, true, now).expect("guarded");
+        assert!(!again);
+        // A write after the summary: seen by the summary and by the list.
+        let late = start + 2 * BLOCK + 3 * KERNEL_PAGE;
+        commit(late, KERNEL_PAGE);
+        assert!(writable(late));
+        // SAFETY: inside its committed read-write page.
+        unsafe { (late as *mut u8).write_volatile(1) };
+        let (_, changed) = writes_since(start, start + SIZE, true, later).expect("guarded");
+        assert!(changed);
+        let (_, after) = writes(start, start + SIZE, true).expect("guarded");
+        assert!(after.iter().any(|&(p, w)| p == late / PAGE && w > later), "{after:?}");
     }
 
     /// A range of view memory whose first block is not mapped is a view

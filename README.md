@@ -522,6 +522,8 @@ Every `VICTORY_...` switch is described in a comment where the code reads it. Th
 | `VICTORY_PLANE_PIN` | off | `1`: uploads of CPU-written planes always take the runtime's mapping lock, as before |
 | `VICTORY_STORE_BESIDE`, `VICTORY_GUARD_HOT` | launcher: `1`, `50` | the title's single stores into guarded memory are done beside the guard; a block written again and again is left open for that many ms |
 | `VICTORY_TEXTURES_BACK` | on (in the code) | textures made in the PC's memory are made in the card's again once it has room (`0`: they stay) |
+| `VICTORY_MIP_RECLAIM` | off | `1`: under VRAM pressure, the on-demand texture mode returns hidden high-detail mip tiles after their last use |
+| `VICTORY_MEMORY_AUDIT` | off | `1`: every ten seconds, log overlap between live GPU copies backed by XMem and cumulative lifetimes of colour and depth targets |
 | `VICTORY_ALLOCATOR` | mimalloc (in the code) | the allocator of the layer's own code (`system`: the Windows heap, as before); the title's and the driver's memory are not touched |
 | `VICTORY_ROOM_REAL` | on (in the code) | no room for new textures while the card's memory in use is within 256 MB of its budget, whatever lies free inside texture blocks (`0`: as before) |
 | `VICTORY_DSP_CONVOLVE`, `VICTORY_DSP_GAIN` | on, `2` | the audio DSP's mono convolutions (TVs, phone calls, reverb); `0` turns them off, the gain sets their level |

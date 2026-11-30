@@ -82,6 +82,8 @@ pub mod shader_cache;
 #[cfg(windows)]
 mod memory;
 #[cfg(windows)]
+mod memory_audit;
+#[cfg(windows)]
 mod shadow;
 #[cfg(windows)]
 mod tiles;
