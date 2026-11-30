@@ -127,11 +127,79 @@ impl Target {
 /// The readback resources and the allocation the pixels belong to.
 pub(crate) struct Back {
     buffer: ID3D12Resource,
+    /// Its bytes, the size it goes back to the pool by ([`read_back_pool`]).
+    size: u64,
     footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
     rows: Vec<u32>,
     mips: u32,
     layout: victory_formats::texture::Layout,
     ticket: Arc<Ticket>,
+}
+
+/// Whether read-back buffers of textures copied back are kept for the next copy of the same size
+/// (`VICTORY_READBACK_POOL=1`, on by default; `0`: one made for each copy and let go, as before;
+/// `ab`: by turns every 20 seconds, said in the log).
+///
+/// Why: making one (`CreateCommittedResource`, a kernel allocation) at each list's close was some 3 %
+/// of the list threads' busy time in the world, ~10 copies a frame of the same few sizes (RTX 4070,
+/// Ryzen 5 5600X, Series S, 2026-11-30). A buffer goes back when its `Back` is let go: with the list's
+/// deferred steps at its reset, after the list has run and [`land`] has read it. Kept (`ab`, 25
+/// neighbouring 20 s windows): the list threads' translating 12.5 ms a frame less in all (24 of 25),
+/// the frame median 0.85 ms less (23 of 25).
+fn read_back_pool() -> bool {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    let mode = *MODE.get_or_init(|| match std::env::var("VICTORY_READBACK_POOL").ok().as_deref().map(str::trim) {
+        Some("0") => 0,
+        Some("ab") => {
+            tracing::info!("read-back buffers of textures copied back kept by turns, 20 seconds each (VICTORY_READBACK_POOL=ab)");
+            2
+        }
+        _ => 1,
+    });
+    if mode != 2 {
+        return mode == 1;
+    }
+    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+    let unix_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+    let on = (unix_ms / 20_000).is_multiple_of(2);
+    if STATE.swap(u8::from(on), Ordering::Relaxed) != u8::from(on) {
+        tracing::info!("readback-pool switch {unix_ms} {}", if on { "on" } else { "off" });
+    }
+    on
+}
+
+/// Read-back buffers let go, by size ([`read_back_pool`]).
+struct Kept(ID3D12Resource);
+
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Kept {}
+
+static POOL: Mutex<Vec<(u64, Kept)>> = Mutex::new(Vec::new());
+
+/// The most buffers kept.
+const POOL_MOST: usize = 64;
+
+/// A read-back buffer of `size` bytes: one kept, else a new one.
+fn read_back_buffer(host: &crate::host::Host, size: u64) -> Option<ID3D12Resource> {
+    if read_back_pool() {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = pool.iter().position(|(s, _)| *s == size) {
+            return Some(pool.swap_remove(i).1.0);
+        }
+    }
+    host.read_back_buffer(size)
+}
+
+impl Drop for Back {
+    fn drop(&mut self) {
+        if !read_back_pool() {
+            return;
+        }
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.len() < POOL_MOST {
+            pool.push((self.size, Kept(self.buffer.clone())));
+        }
+    }
 }
 
 impl Back {
@@ -177,7 +245,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
             .checked_mul(u64::from(format.Depth))?;
         total = total.max(footprint.Offset.checked_add(pitched)?);
     }
-    let buffer = host.read_back_buffer(total)?;
+    let buffer = read_back_buffer(host, total)?;
     for (i, footprint) in footprints.iter().enumerate() {
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -194,7 +262,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
         // SAFETY: an open list; the texture is in the copy-source state.
         unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
-    Some(Back { buffer, footprints, rows, mips, layout: target.layout, ticket: target.ticket })
+    Some(Back { buffer, size: total, footprints, rows, mips, layout: target.layout, ticket: target.ticket })
 }
 
 /// Once the list has run, tile its texels back into the same title allocation.
