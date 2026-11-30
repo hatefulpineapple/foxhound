@@ -750,6 +750,54 @@ impl AskedFirst {
     }
 }
 
+/// The priority of the thread kept for [`ask_first`] (`VICTORY_ASK_PRIORITY=<n>`, -2 to 2; 2 by
+/// default, the highest; `ab`: 2 and as made by turns every 20 seconds, said in the log). Set at
+/// each asking, on that thread, when it changes.
+///
+/// Why: the submitting thread waits for that asking, and the thread was woken some 150 us after its
+/// job was sent: 2.6-3.0 ms a frame, beside 5.2 ms of asking (17.6 askings a frame; RTX 4070, Ryzen 5
+/// 5600X, Series S, 2026-11-30), with our other helpers and the title's threads on the cores. At the
+/// highest priority: 0.3 ms queued, the submitting thread's wait for it 5.9 -> 3.1 ms a frame, the frame
+/// median about 1.3 ms less (21 of 25 neighbouring 20 s windows, `ab`).
+fn ask_thread_priority() {
+    use std::cell::Cell;
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+    // (Not a submitting thread that makes the asking itself, when there is no thread for it.)
+    if std::thread::current().name() != Some("victory-ask") {
+        return;
+    }
+    static MODE: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+    // Some(n): that; None: by turns.
+    let mode = *MODE.get_or_init(|| match std::env::var("VICTORY_ASK_PRIORITY").ok().as_deref().map(str::trim) {
+        Some("ab") => {
+            tracing::info!("the asking thread at the highest priority by turns, 20 seconds each (VICTORY_ASK_PRIORITY=ab)");
+            None
+        }
+        Some(v) => Some(v.parse::<i32>().map_or(2, |p| p.clamp(-2, 2))),
+        None => Some(2),
+    });
+    thread_local! {
+        static SET: Cell<Option<i32>> = const { Cell::new(None) };
+    }
+    let want = match mode {
+        Some(p) => p,
+        None => {
+            let unix_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+            let on = (unix_ms / 20_000).is_multiple_of(2);
+            if SET.get().is_some_and(|p| (p == 2) != on) || SET.get().is_none() {
+                tracing::info!("ask-priority switch {unix_ms} {}", if on { "on" } else { "off" });
+            }
+            // Off: as the thread was made ([`crate::cores`]'s helper priority, else above normal).
+            if on { 2 } else { std::env::var("VICTORY_HELPER_PRIORITY").ok().and_then(|v| v.trim().parse::<i32>().ok()).map_or(1, |p| p.clamp(-2, 2)) }
+        }
+    };
+    if SET.get() != Some(want) {
+        // SAFETY: this thread's own priority.
+        unsafe { SetThreadPriority(GetCurrentThread(), want) };
+        SET.set(Some(want));
+    }
+}
+
 /// [`ask_once`] of `ranges`, begun on the thread kept for it ([`first`]);
 /// here and now if there is no such thread.
 pub(crate) fn ask_first(ranges: Vec<(usize, usize)>) -> AskedFirst {
@@ -758,6 +806,7 @@ pub(crate) fn ask_first(ranges: Vec<(usize, usize)>) -> AskedFirst {
     let done = std::sync::Arc::new((Mutex::new(false), Condvar::new()));
     let told = done.clone();
     let job: Job = Box::new(move || {
+        ask_thread_priority();
         // (However it ends, the submission that waits goes on: where no
         // asking stands it makes its own.)
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ask_once(&ranges)));
