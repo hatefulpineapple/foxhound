@@ -155,6 +155,17 @@ enum Stop {
     Fail(ShaderError),
 }
 
+/// Whether dword-or-wider `buffer_load_*`/`buffer_store_*` clear the two low
+/// bits of their byte address, as the console does in DWORD alignment mode
+/// (RDNA2 ISA 8.1.7). `VICTORY_VMEM_ALIGN4=0`: off. A console that runs
+/// with UNALIGNED mode (SH_MEM_CONFIG) reads a dword at any byte, so the
+/// switch tells the two apart. Part of the translation: the shader cache
+/// keys on it.
+pub(crate) fn vmem_align4() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VMEM_ALIGN4").is_none_or(|v| v != "0"))
+}
+
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     lower_counted(parts, counted_in_threads(parts))
 }
@@ -1620,6 +1631,10 @@ impl<'a> Lower<'a> {
             self.exit(b)?;
         }
         self.fill_phis()?;
+        #[cfg(test)]
+        if let Some(inspect) = tests::INSPECT_OFFSETS.take() {
+            inspect(&self.s.m);
+        }
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();

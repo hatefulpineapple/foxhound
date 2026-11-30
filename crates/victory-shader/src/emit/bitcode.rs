@@ -326,6 +326,25 @@ impl Module {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn call_args<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a [V]> {
+        self.insts.iter().filter_map(move |inst| match &inst.op {
+            Op::Call(f, args) if self.funcs[*f as usize].name == name => Some(args.as_slice()),
+            _ => None,
+        })
+    }
+
+    /// Whether `v` is computed from a value masked with `!3` (a test's look at an address).
+    #[cfg(test)]
+    pub(super) fn clears_low_bits(&self, v: V) -> bool {
+        let V::Inst(i) = v else { return false };
+        match &self.insts[i as usize].op {
+            Op::Bin(Bin::And, _, b) if self.int_value(*b) == Some(-4) => true,
+            Op::Bin(_, a, b) => self.clears_low_bits(*a) || self.clears_low_bits(*b),
+            _ => false,
+        }
+    }
+
     /// Gives constant `old` the content of `new` (both stay valid).
     pub fn replace_const(&mut self, old: V, new: V) {
         if let (V::Const(o), V::Const(n)) = (old, new) {
