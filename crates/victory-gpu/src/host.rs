@@ -11904,6 +11904,20 @@ impl Host {
         }
         // (`VICTORY_VRAM_BUDGET_MB`: no more than that is taken as the budget)
         let budget = vram_budget_cap().map_or(own.Budget, |cap| own.Budget.min(cap));
+        // Less what DLSS Frame Generation needs while it runs
+        // (`crate::streamline::vram_headroom`), never under three quarters.
+        let headroom = crate::streamline::vram_headroom();
+        let budget = budget.saturating_sub(headroom).max(budget / 4 * 3);
+        if headroom > 0 {
+            static TOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if TOLD.swap(headroom, Ordering::Relaxed) != headroom {
+                tracing::info!(
+                    headroom_mb = headroom >> 20,
+                    budget_mb = budget >> 20,
+                    "the card's memory: left out of the budget for DLSS Frame Generation (VICTORY_FRAMEGEN_RESERVE_MB)"
+                );
+            }
+        }
         Some([budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
     }
 
